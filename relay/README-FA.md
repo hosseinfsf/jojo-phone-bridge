@@ -42,7 +42,11 @@ RELAY_URL=https://<دامنه> ADMIN_TOKEN=... node tools/send-command.mjs snaps
 
 ## API
 
-همه `/api/*` نیازمند `Authorization: Bearer <ADMIN_TOKEN>` هستند:
+همه `/api/*` نیازمند `Authorization: Bearer <token>` هستند. دو نقش داریم:
+`ADMIN_TOKEN` (همه‌چیز) و `COMMAND_TOKEN` اختیاری و کم‌دسترسی (فقط
+`status` و `command`؛ هرگز pair/revoke، با سقف ۱۲۰ فرمان در دقیقه و
+فهرست مجاز `COMMAND_ALLOW`). توکنی که در vault جوجو می‌نشیند فقط
+`COMMAND_TOKEN` است؛ `ADMIN_TOKEN` هرگز از Railway بیرون نمی‌آید.
 
 | مسیر | کار |
 |---|---|
@@ -60,4 +64,4 @@ RELAY_URL=https://<دامنه> ADMIN_TOKEN=... node tools/send-command.mjs snaps
 cd relay && npm install && npm test
 ```
 
-۹ تست: جفت‌سازی یک‌بارمصرف، نیاز به توکن ادمین، رفت‌وبرگشت فرمان HMAC با نتیجه امضاشده، رد نتیجه جعلی، اثبات secret در اتصال مجدد، لغو دستگاه، و ذخیره رمزگذاری‌شده secretها.
+۱۲ تست: جفت‌سازی یک‌بارمصرف، نیاز به توکن ادمین، رفت‌وبرگشت فرمان HMAC با نتیجه امضاشده، رد نتیجه جعلی، اثبات secret در اتصال مجدد، لغو دستگاه، و ذخیره رمزگذاری‌شده secretها.

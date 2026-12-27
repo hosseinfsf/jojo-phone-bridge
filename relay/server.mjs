@@ -13,6 +13,11 @@
 //   envelopes (>2 min), replayed nonces, and anything while user consent
 //   is inactive or a non-browser app is in the foreground.
 // - Results are signed back: HMAC(deviceSecret, `result|id|result`).
+// - Two caller roles: ADMIN_TOKEN (pair/revoke/status/command) and the
+//   optional least-privilege COMMAND_TOKEN (status + command only, never
+//   pair/revoke). Muse's vault holds only COMMAND_TOKEN, so a leak there
+//   cannot pair a new device or revoke one, and rotating it never touches
+//   pairing. COMMAND_ALLOW optionally restricts command verbs.
 // - Device secrets at rest are AES-256-GCM encrypted with RELAY_MASTER_KEY.
 //   Without DB_PATH + RELAY_MASTER_KEY the relay is in-memory only and a
 //   restart requires re-pairing (safe default, never plaintext on disk).
@@ -60,6 +65,17 @@ function parseMasterKey(raw) {
 export function createRelay(options = {}) {
   const adminToken = options.adminToken ?? process.env.ADMIN_TOKEN ?? "";
   if (adminToken.length < 16) throw new Error("ADMIN_TOKEN must be set (>=16 chars)");
+  const commandToken = options.commandToken ?? process.env.COMMAND_TOKEN ?? "";
+  if (commandToken && timingSafeEqualStr(commandToken, adminToken)) {
+    throw new Error("COMMAND_TOKEN must differ from ADMIN_TOKEN");
+  }
+  if (commandToken && commandToken.length < 32) throw new Error("COMMAND_TOKEN must be >=32 chars");
+  const commandAllow = new Set(
+    (options.commandAllow ?? process.env.COMMAND_ALLOW ?? "snapshot,back,scroll,tap,tapText,type")
+      .split(",").map((v) => v.trim()).filter(Boolean),
+  );
+  const commandRateLimit = options.commandRateLimit ?? 120; // per minute, command role
+  const commandLog = [];
   const masterKey = parseMasterKey(options.masterKey ?? process.env.RELAY_MASTER_KEY);
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? "";
   if (dbPath && !masterKey) throw new Error("DB_PATH requires RELAY_MASTER_KEY (secrets are never stored in plaintext)");
@@ -113,9 +129,19 @@ export function createRelay(options = {}) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
   }
 
-  function isAdmin(req) {
+  function callerRole(req) {
     const header = req.headers.authorization ?? "";
-    return header.startsWith("Bearer ") && timingSafeEqualStr(header.slice(7), adminToken);
+    if (!header.startsWith("Bearer ")) return null;
+    const token = header.slice(7);
+    if (timingSafeEqualStr(token, adminToken)) return "admin";
+    if (commandToken && timingSafeEqualStr(token, commandToken)) return "command";
+    return null;
+  }
+
+  function commandVerb(command) {
+    if (typeof command !== "string") return "";
+    const i = command.indexOf(":");
+    return i === -1 ? command : command.slice(0, i);
   }
 
   function readBody(req) {
@@ -181,7 +207,14 @@ export function createRelay(options = {}) {
         return json(res, 200, { ok: true, service: "jojo-phone-bridge-relay" });
       }
       if (!url.pathname.startsWith("/api/")) return json(res, 404, { error: "not_found" });
-      if (!isAdmin(req)) return json(res, 401, { error: "unauthorized" });
+      const role = callerRole(req);
+      if (!role) return json(res, 401, { error: "unauthorized" });
+      const commandRoleAllowed =
+        (req.method === "GET" && url.pathname === "/api/status") ||
+        (req.method === "POST" && url.pathname === "/api/command");
+      if (role === "command" && !commandRoleAllowed) {
+        return json(res, 403, { error: "forbidden_for_command_token" });
+      }
 
       if (req.method === "GET" && url.pathname === "/api/status") {
         return json(res, 200, {
@@ -216,6 +249,17 @@ export function createRelay(options = {}) {
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const { command, deviceId } = await readBody(req);
+        if (role === "command") {
+          if (!commandAllow.has(commandVerb(command))) {
+            return json(res, 403, { error: "command_not_allowed" });
+          }
+          const cutoff = now() - 60_000;
+          while (commandLog.length && commandLog[0] < cutoff) commandLog.shift();
+          if (commandLog.length >= commandRateLimit) {
+            return json(res, 429, { error: "rate_limited" });
+          }
+          commandLog.push(now());
+        }
         const out = await sendCommand(deviceId, command);
         return json(res, 200, out);
       }

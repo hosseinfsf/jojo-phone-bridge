@@ -184,3 +184,33 @@ test("secrets persist AES-GCM encrypted and reload", async (t) => {
   assert.ok(second.devices.get(deviceId)?.secret.equals(secret));
   assert.throws(() => createRelay({ adminToken: ADMIN, dbPath }), /RELAY_MASTER_KEY/);
 });
+
+const COMMAND = "test-command-token-0123456789abcdef";
+
+test("command token: status+command only, never pair/revoke", async (t) => {
+  const { base, wsUrl } = await startRelay(t, { commandToken: COMMAND });
+  const { ws, deviceId, secret } = await pairPhone(t, base, wsUrl);
+  assert.equal((await api(base, "GET", "/api/status", undefined, COMMAND)).status, 200);
+  assert.equal((await api(base, "POST", "/api/pair", { code: "123456" }, COMMAND)).status, 403);
+  assert.equal((await api(base, "DELETE", `/api/devices/${deviceId}`, undefined, COMMAND)).status, 403);
+  const p = api(base, "POST", "/api/command", { command: "snapshot" }, COMMAND);
+  const cmd = await ws.next("command");
+  ws.send(JSON.stringify({ type: "result", id: cmd.id, result: "ok",
+    signature: hmacHex(secret, `result|${cmd.id}|ok`) }));
+  assert.equal((await p).status, 200);
+});
+
+test("command token: verb allowlist and rate limit", async (t) => {
+  const { base } = await startRelay(t, { commandToken: COMMAND, commandAllow: "snapshot", commandRateLimit: 2 });
+  assert.equal((await api(base, "POST", "/api/command", { command: "type:hi" }, COMMAND)).status, 403);
+  assert.equal((await api(base, "POST", "/api/command", { command: "snapshot" }, COMMAND)).status, 409);
+  assert.equal((await api(base, "POST", "/api/command", { command: "snapshot" }, COMMAND)).status, 409);
+  assert.equal((await api(base, "POST", "/api/command", { command: "snapshot" }, COMMAND)).status, 429);
+  // Admin is not rate limited and not verb restricted.
+  assert.equal((await api(base, "POST", "/api/command", { command: "type:hi" })).status, 409);
+});
+
+test("command token must be long and differ from admin", async (t) => {
+  assert.throws(() => createRelay({ adminToken: ADMIN, commandToken: "short" }), /COMMAND_TOKEN/);
+  assert.throws(() => createRelay({ adminToken: ADMIN, commandToken: ADMIN }), /differ/);
+});

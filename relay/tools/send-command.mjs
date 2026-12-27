@@ -2,7 +2,7 @@
 // Muse-side helper: send one command through the relay and print the result.
 //
 //   RELAY_URL=https://your-relay.up.railway.app \
-//   ADMIN_TOKEN=... \
+//   COMMAND_TOKEN=... \
 //   node tools/send-command.mjs snapshot
 //   node tools/send-command.mjs "tapText:Login"
 //   node tools/send-command.mjs --pair 123456
@@ -11,9 +11,12 @@
 // The token stays in the environment; never pass it as an argument or in chat.
 
 const base = (process.env.RELAY_URL ?? "").replace(/\/$/, "");
-const token = process.env.ADMIN_TOKEN ?? "";
+// Prefer the least-privilege COMMAND_TOKEN; --pair still needs ADMIN_TOKEN.
+const token = process.argv[2] === "--pair"
+  ? (process.env.ADMIN_TOKEN ?? "")
+  : (process.env.COMMAND_TOKEN || process.env.ADMIN_TOKEN || "");
 if (!base.startsWith("https://") || token.length < 16) {
-  console.error("Set RELAY_URL=https://... and ADMIN_TOKEN (>=16 chars) in the environment.");
+  console.error("Set RELAY_URL=https://... and COMMAND_TOKEN (or ADMIN_TOKEN for --pair) in the environment.");
   process.exit(2);
 }
 
