@@ -31,6 +31,22 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 
 const COMMAND_RE = /^(snapshot|back|openChrome|openUrl:https:\/\/[^\s]+|scroll:(forward|backward)|tap:\d{1,5}:\d{1,5}|tapText:.+|type:.*)$/s;
+// Verbs an APK that predates capability negotiation understands. Sending it a
+// newer verb (openChrome/openUrl) used to surface as the misleading phone
+// error bad_signature_or_expired, because its parser rejected the command
+// after the HMAC had already verified.
+export const LEGACY_CAPABILITIES = ["snapshot", "back", "scroll", "tap", "tapText", "type"];
+export const ALL_CAPABILITIES = [...LEGACY_CAPABILITIES, "openChrome", "openUrl"];
+
+export function sanitizeCapabilities(input) {
+  if (!Array.isArray(input)) return [...LEGACY_CAPABILITIES];
+  const caps = [...new Set(input.filter((v) => ALL_CAPABILITIES.includes(v)))];
+  return caps.length ? caps : [...LEGACY_CAPABILITIES];
+}
+
+function sanitizeAppVersion(input) {
+  return typeof input === "string" && /^[\w.+-]{1,32}$/.test(input) ? input : null;
+}
 
 export function validCommand(command) {
   if (typeof command !== "string" || command.length === 0 || command.length > 2000) return false;
@@ -102,6 +118,7 @@ export function createRelay(options = {}) {
     if (!dbPath) return;
     const plain = JSON.stringify([...devices.entries()].map(([id, d]) => ({
       id, secret: d.secret.toString("base64"), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
+      appVersion: d.appVersion ?? null, capabilities: d.capabilities ?? LEGACY_CAPABILITIES,
     })));
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv("aes-256-gcm", masterKey, iv);
@@ -123,7 +140,10 @@ export function createRelay(options = {}) {
     decipher.setAuthTag(Buffer.from(blob.tag, "base64"));
     const plain = Buffer.concat([decipher.update(Buffer.from(blob.data, "base64")), decipher.final()]).toString("utf8");
     for (const d of JSON.parse(plain)) {
-      devices.set(d.id, { secret: Buffer.from(d.secret, "base64"), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, ws: null });
+      devices.set(d.id, {
+        secret: Buffer.from(d.secret, "base64"), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
+        appVersion: sanitizeAppVersion(d.appVersion), capabilities: sanitizeCapabilities(d.capabilities), ws: null,
+      });
     }
   }
   load();
@@ -188,9 +208,20 @@ export function createRelay(options = {}) {
     const found = onlineDevice(deviceId);
     if (!found) throw Object.assign(new Error(deviceId ? "device_offline" : "no_single_online_device"), { status: 409 });
     const [id, device] = found;
+    const verb = commandVerb(command);
+    const capabilities = device.capabilities ?? LEGACY_CAPABILITIES;
+    if (!capabilities.includes(verb)) {
+      throw Object.assign(new Error("unsupported_command_update_app"), {
+        status: 409,
+        details: { command: verb, appVersion: device.appVersion ?? null, capabilities },
+      });
+    }
     const commandId = crypto.randomUUID();
     const nonce = crypto.randomBytes(16).toString("hex");
-    const envelope = `${nonce}|${now() + 60_000}|${command}`;
+    const issuedAt = now();
+    // 120s window (was 60s): the phone judges expiry on relay-corrected time
+    // learned from serverTimeMs, and the nonce cache still blocks replays.
+    const envelope = `${nonce}|${issuedAt + 120_000}|${command}`;
     const signature = hmacHex(device.secret, envelope);
     const result = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -199,7 +230,7 @@ export function createRelay(options = {}) {
       }, commandTimeoutMs);
       pendingCommands.set(commandId, { resolve, reject, timer, deviceId: id });
     });
-    send(device.ws, { type: "command", id: commandId, envelope, signature });
+    send(device.ws, { type: "command", id: commandId, envelope, signature, serverTimeMs: issuedAt });
     return { deviceId: id, result: await result };
   }
 
@@ -224,6 +255,7 @@ export function createRelay(options = {}) {
         return json(res, 200, {
           devices: [...devices.entries()].map(([id, d]) => ({
             id, online: d.ws?.readyState === d.ws.OPEN, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
+            appVersion: d.appVersion ?? null, capabilities: d.capabilities ?? LEGACY_CAPABILITIES,
           })),
           pairingSessions: pairingSessions.size,
         });
@@ -247,7 +279,7 @@ export function createRelay(options = {}) {
         const deviceId = crypto.randomUUID();
         const secret = crypto.randomBytes(32);
         pendingPairings.set(deviceId, { secret, ws: session.ws, expiresAt: now() + 30_000 });
-        send(session.ws, { type: "paired", deviceId, secret: secret.toString("base64") });
+        send(session.ws, { type: "paired", deviceId, secret: secret.toString("base64"), serverTimeMs: now() });
         return json(res, 200, { deviceId, status: "awaiting_phone_ack" });
       }
 
@@ -280,7 +312,7 @@ export function createRelay(options = {}) {
 
       return json(res, 404, { error: "not_found" });
     } catch (err) {
-      return json(res, err.status ?? 500, { error: err.message ?? "internal_error" });
+      return json(res, err.status ?? 500, { error: err.message ?? "internal_error", ...(err.details ?? {}) });
     }
   });
 
@@ -293,7 +325,7 @@ export function createRelay(options = {}) {
     const challenge = crypto.randomBytes(16).toString("hex");
     ws.challenge = challenge;
     ws.deviceId = null;
-    send(ws, { type: "challenge", nonce: challenge });
+    send(ws, { type: "challenge", nonce: challenge, serverTimeMs: now() });
 
     ws.on("message", (raw) => {
       let msg;
@@ -309,7 +341,7 @@ export function createRelay(options = {}) {
         const code = String(100000 + crypto.randomInt(900000));
         const codeHash = crypto.createHash("sha256").update(code).digest("hex");
         pairingSessions.set(codeHash, { ws, expiresAt: now() + 5 * 60_000, attempts: 0 });
-        return send(ws, { type: "pair_code", code, expiresInSeconds: 300 });
+        return send(ws, { type: "pair_code", code, expiresInSeconds: 300, serverTimeMs: now() });
       }
 
       if (msg.type === "paired_ack") {
@@ -321,10 +353,14 @@ export function createRelay(options = {}) {
         const expected = hmacHex(pending.secret, `paired|${msg.deviceId}|${challenge}`);
         if (!timingSafeEqualStr(msg.proof ?? "", expected)) return send(ws, { type: "error", error: "bad_proof" });
         pendingPairings.delete(msg.deviceId);
-        devices.set(msg.deviceId, { secret: pending.secret, createdAt: now(), lastSeenAt: now(), ws });
+        devices.set(msg.deviceId, {
+          secret: pending.secret, createdAt: now(), lastSeenAt: now(), ws,
+          appVersion: sanitizeAppVersion(msg.appVersion),
+          capabilities: sanitizeCapabilities(msg.capabilities),
+        });
         ws.deviceId = msg.deviceId;
         persist();
-        return send(ws, { type: "hello_ok", deviceId: msg.deviceId, paired: true });
+        return send(ws, { type: "hello_ok", deviceId: msg.deviceId, paired: true, serverTimeMs: now() });
       }
 
       if (msg.type === "hello") {
@@ -335,9 +371,11 @@ export function createRelay(options = {}) {
         if (device.ws && device.ws !== ws) device.ws.close(4002, "replaced");
         device.ws = ws;
         device.lastSeenAt = now();
+        device.appVersion = sanitizeAppVersion(msg.appVersion);
+        device.capabilities = sanitizeCapabilities(msg.capabilities);
         ws.deviceId = msg.deviceId;
         persist();
-        return send(ws, { type: "hello_ok", deviceId: msg.deviceId });
+        return send(ws, { type: "hello_ok", deviceId: msg.deviceId, serverTimeMs: now() });
       }
 
       if (msg.type === "result") {

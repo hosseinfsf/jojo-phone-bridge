@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { createRelay, hmacHex, validCommand } from "../server.mjs";
+import { createRelay, hmacHex, validCommand, sanitizeCapabilities, LEGACY_CAPABILITIES } from "../server.mjs";
 
 const ADMIN = "test-admin-token-0123456789";
 
@@ -35,7 +35,9 @@ function connectPhone(wsUrl) {
       waiters.push({ type, resolve: (m) => { clearTimeout(timer); res(m); } });
     });
     ws.on("open", async () => {
-      ws.challenge = (await ws.next("challenge")).nonce;
+      const challenge = await ws.next("challenge");
+      ws.challenge = challenge.nonce;
+      ws.challengeMsg = challenge;
       resolve(ws);
     });
   });
@@ -50,8 +52,9 @@ async function api(base, method, pathname, body, token = ADMIN) {
   return { status: res.status, body: await res.json() };
 }
 
-/** Full pairing; returns { ws, deviceId, secret }. */
-async function pairPhone(t, base, wsUrl) {
+/** Full pairing; returns { ws, deviceId, secret }. Pass { legacy: true } to
+ * simulate a pre-capability-negotiation APK (no appVersion/capabilities). */
+async function pairPhone(t, base, wsUrl, opts = {}) {
   const ws = await connectPhone(wsUrl);
   t.after(() => ws.terminate());
   ws.send(JSON.stringify({ type: "pair_start" }));
@@ -65,6 +68,10 @@ async function pairPhone(t, base, wsUrl) {
   assert.equal(secret.length, 32);
   ws.send(JSON.stringify({
     type: "paired_ack", deviceId: msg.deviceId,
+    ...(opts.legacy ? {} : {
+      appVersion: "0.2.2",
+      capabilities: ["snapshot", "back", "scroll", "tap", "tapText", "type", "openChrome", "openUrl"],
+    }),
     proof: hmacHex(secret, `paired|${msg.deviceId}|${ws.challenge}`),
   }));
   const ok = await ws.next("hello_ok");
@@ -118,8 +125,11 @@ test("HMAC command round-trip with signed result", async (t) => {
   const [nonce, expiry, command] = cmd.envelope.split("|");
   assert.equal(command, "snapshot");
   assert.ok(nonce.length >= 8);
-  assert.ok(Number(expiry) > Date.now() && Number(expiry) < Date.now() + 120_000);
+  // 120s envelope window, judged by the phone on relay-corrected time.
+  assert.ok(Number(expiry) > Date.now() + 110_000 && Number(expiry) < Date.now() + 125_000);
   assert.equal(cmd.signature, hmacHex(secret, cmd.envelope));
+  assert.ok(Math.abs(cmd.serverTimeMs - Date.now()) < 5_000);
+  assert.ok(Math.abs(ws.challengeMsg.serverTimeMs - Date.now()) < 5_000);
 
   const result = "snapshot:\nExample Domain";
   ws.send(JSON.stringify({
@@ -219,4 +229,51 @@ test("command token: verb allowlist and rate limit", async (t) => {
 test("command token must be long and differ from admin", async (t) => {
   assert.throws(() => createRelay({ adminToken: ADMIN, commandToken: "short" }), /COMMAND_TOKEN/);
   assert.throws(() => createRelay({ adminToken: ADMIN, commandToken: ADMIN }), /differ/);
+});
+
+test("legacy APK: openChrome refused as unsupported, snapshot still works", async (t) => {
+  const { base, wsUrl } = await startRelay(t);
+  const { ws, secret } = await pairPhone(t, base, wsUrl, { legacy: true });
+
+  // This is the exact failure seen live: a pre-0.2.1 APK answered
+  // bad_signature_or_expired for openChrome. Now the relay refuses up front.
+  const refused = await api(base, "POST", "/api/command", { command: "openChrome" });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "unsupported_command_update_app");
+  assert.equal(refused.body.command, "openChrome");
+  assert.deepEqual(refused.body.capabilities, LEGACY_CAPABILITIES);
+
+  const status = await api(base, "GET", "/api/status");
+  assert.equal(status.body.devices[0].appVersion, null);
+  assert.deepEqual(status.body.devices[0].capabilities, LEGACY_CAPABILITIES);
+
+  const p = api(base, "POST", "/api/command", { command: "snapshot" });
+  const cmd = await ws.next("command");
+  ws.send(JSON.stringify({ type: "result", id: cmd.id, result: "ok",
+    signature: hmacHex(secret, `result|${cmd.id}|ok`) }));
+  assert.equal((await p).status, 200);
+});
+
+test("capability negotiation: new APK accepts openChrome, status shows version", async (t) => {
+  const { base, wsUrl } = await startRelay(t);
+  const { ws, secret } = await pairPhone(t, base, wsUrl);
+  const status = await api(base, "GET", "/api/status");
+  assert.equal(status.body.devices[0].appVersion, "0.2.2");
+  assert.ok(status.body.devices[0].capabilities.includes("openChrome"));
+
+  const p = api(base, "POST", "/api/command", { command: "openChrome" });
+  const cmd = await ws.next("command");
+  assert.ok(cmd.envelope.endsWith("|openChrome"));
+  assert.equal(cmd.signature, hmacHex(secret, cmd.envelope));
+  ws.send(JSON.stringify({ type: "result", id: cmd.id, result: "ok:openChrome",
+    signature: hmacHex(secret, `result|${cmd.id}|ok:openChrome`) }));
+  const out = await p;
+  assert.equal(out.status, 200);
+  assert.equal(out.body.result, "ok:openChrome");
+});
+
+test("sanitizeCapabilities drops unknown verbs, falls back to legacy", () => {
+  assert.deepEqual(sanitizeCapabilities(undefined), LEGACY_CAPABILITIES);
+  assert.deepEqual(sanitizeCapabilities(["shell", "rm"]), LEGACY_CAPABILITIES);
+  assert.deepEqual(sanitizeCapabilities(["snapshot", "snapshot", "openChrome"]), ["snapshot", "openChrome"]);
 });

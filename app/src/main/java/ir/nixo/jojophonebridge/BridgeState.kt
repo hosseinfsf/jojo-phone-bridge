@@ -14,13 +14,25 @@ object BridgeState {
     private var authenticator: CommandAuthenticator? = null
     private var authenticatorKey: String? = null
 
+    /** Relay-clock minus phone-clock, learned from challenge/hello_ok/command
+     * serverTimeMs. Command expiry is judged on corrected time so a skewed
+     * phone wall clock cannot reject fresh envelopes. */
+    @Volatile var serverClockOffsetMs: Long = 0L
+        private set
+
+    fun updateServerClock(serverTimeMs: Long, localNowMs: Long = System.currentTimeMillis()): Boolean {
+        val offset = RelayProtocol.serverClockOffsetMs(serverTimeMs, localNowMs) ?: return false
+        serverClockOffsetMs = offset
+        return true
+    }
+
     @Synchronized
     fun authenticatorFor(secret: ByteArray): CommandAuthenticator {
         val key = MessageDigest.getInstance("SHA-256").digest(secret)
             .joinToString("") { "%02x".format(it) }
         val existing = authenticator
         if (existing == null || authenticatorKey != key) {
-            val created = CommandAuthenticator(secret)
+            val created = CommandAuthenticator(secret) { System.currentTimeMillis() + serverClockOffsetMs }
             authenticator = created
             authenticatorKey = key
             return created
@@ -42,8 +54,8 @@ object BridgeState {
      * as local commands. Returns the raw result to sign back to the relay.
      */
     fun executeRemote(secret: ByteArray, envelope: String, signature: String): String {
-        val command = authenticatorFor(secret).verify(envelope, signature)
-            ?: return "error:bad_signature_or_expired"
+        val (command, error) = authenticatorFor(secret).verifyDetailed(envelope, signature)
+        if (command == null) return "error:${error ?: "bad_signature"}"
         return execute(command)
     }
 }

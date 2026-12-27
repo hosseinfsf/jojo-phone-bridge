@@ -9,6 +9,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -130,6 +131,7 @@ object RelayClient {
         val store = SecretStore(context)
         when (msg.optString("type")) {
             "challenge" -> {
+                BridgeState.updateServerClock(msg.optLong("serverTimeMs"))
                 val challenge = msg.optString("nonce")
                 val secret = store.loadSecret()
                 val deviceId = store.loadDeviceId()
@@ -137,6 +139,8 @@ object RelayClient {
                     send(ws, JSONObject()
                         .put("type", "hello")
                         .put("deviceId", deviceId)
+                        .put("appVersion", RelayProtocol.APP_VERSION)
+                        .put("capabilities", JSONArray(RelayProtocol.capabilities))
                         .put("proof", RelayProtocol.helloProof(secret, deviceId, challenge)))
                     setStatus("متصل؛ در حال احراز هویت…")
                 } else {
@@ -166,14 +170,19 @@ object RelayClient {
                 send(ws, JSONObject()
                     .put("type", "paired_ack")
                     .put("deviceId", deviceId)
+                    .put("appVersion", RelayProtocol.APP_VERSION)
+                    .put("capabilities", JSONArray(RelayProtocol.capabilities))
                     .put("proof", RelayProtocol.pairedAckProof(secret, deviceId, challenge)))
                 setStatus("جفت‌سازی انجام شد؛ در حال تأیید نهایی…")
             }
             "hello_ok" -> {
+                BridgeState.updateServerClock(msg.optLong("serverTimeMs"))
                 attempt = 0
                 setStatus("✅ متصل به relay — آماده فرمان (با رضایت فعال)")
             }
             "command" -> {
+                // Refresh the offset right before expiry is judged.
+                BridgeState.updateServerClock(msg.optLong("serverTimeMs"))
                 val id = msg.optString("id")
                 val envelope = msg.optString("envelope")
                 val signature = msg.optString("signature")

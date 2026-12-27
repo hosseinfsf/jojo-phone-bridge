@@ -46,3 +46,17 @@ Remote use: deploy the relay (see `relay/README-FA.md`), grant consent, enter th
 Local commands verified on-device (real Chrome snapshot). Relay server + Android client
 implemented and unit/integration tested; end-to-end remote control still needs the relay
 deployed (Railway) and one live pairing + command test on the phone.
+
+## 0.2.2: capability negotiation + relay-clock correction
+
+`openChrome` sent to a pre-0.2.1 APK used to return the misleading
+`error:bad_signature_or_expired` (its parser rejected the unknown verb after
+the HMAC had verified). Now the phone reports `appVersion` + `capabilities`
+on hello/paired_ack; the relay refuses unsupported verbs up front with
+`409 unsupported_command_update_app` (legacy APKs are assumed to support only
+snapshot/back/scroll/tap/tapText/type), and `/api/status` shows the connected
+app's version/capabilities. The relay also sends `serverTimeMs` on
+challenge/hello_ok/command and issues 120s envelopes; the phone judges expiry
+on relay-corrected time, so a skewed phone wall clock no longer rejects fresh
+commands. Phone-side rejection reasons are now precise: `bad_signature`,
+`expired_or_clock_skew`, `replayed_nonce`, `unknown_command`.

@@ -129,6 +129,22 @@ object RelayCrypto {
  * admin token on the other side, so a stolen code alone pairs nothing.
  */
 object RelayProtocol {
+    const val APP_VERSION = "0.2.2"
+    /** Command verbs this APK actually understands; sent on hello so the relay
+     * can refuse newer commands to an old APK instead of letting its parser
+     * reject them as a misleading bad_signature_or_expired. */
+    val capabilities = listOf(
+        "snapshot", "back", "scroll", "tap", "tapText", "type", "openChrome", "openUrl"
+    )
+    /** Offset to add to the phone clock to estimate relay time. A phone with a
+     * skewed wall clock otherwise rejects every fresh envelope as expired.
+     * The relay is reached over TLS and is the command signer, so its clock is
+     * the reference; absurd values are still refused. */
+    fun serverClockOffsetMs(serverTimeMs: Long, localNowMs: Long): Long? {
+        if (serverTimeMs <= 0L) return null
+        val offset = serverTimeMs - localNowMs
+        return offset.takeIf { it in -7L * 24 * 60 * 60_000L..7L * 24 * 60 * 60_000L }
+    }
     /** Only wss:// (TLS) relays; cleartext is refused even before Android's own block. */
     fun validRelayUrl(url: String): Boolean {
         val u = url.trim()
@@ -153,20 +169,43 @@ object RelayProtocol {
         minOf(30L, 2L shl attempt.coerceIn(0, 4))
 }
 
-/** Every command envelope: nonce|expiryEpochMs|command  +  HMAC-SHA256(secret, envelope) hex. */
+/** Every command envelope: nonce|expiryEpochMs|command  +  HMAC-SHA256(secret, envelope) hex.
+ * [clock] should already be corrected toward relay time (see
+ * RelayProtocol.serverClockOffsetMs); expiry is judged against it. */
 class CommandAuthenticator(private val secret: ByteArray, private val clock: () -> Long = System::currentTimeMillis) {
     private val seenNonces = LinkedHashSet<String>()
-    fun verify(envelope: String, signatureHex: String): BridgeCommand? {
-        val parts = envelope.split("|", limit = 3); if (parts.size != 3) return null
+
+    /** Returns the command, or null plus a precise machine-readable reason:
+     * bad_signature | expired_or_clock_skew | replayed_nonce | unknown_command.
+     * (Previously an unknown verb from a newer relay — e.g. openChrome sent to
+     * a pre-0.2.1 APK — was reported as bad_signature_or_expired.) */
+    @Synchronized
+    fun verifyDetailed(envelope: String, signatureHex: String): Pair<BridgeCommand?, String?> {
+        val parts = envelope.split("|", limit = 3)
+        if (parts.size != 3) return null to "bad_signature"
         val (nonce, expiry, command) = parts
-        if (nonce.length !in 8..64 || nonce in seenNonces) return null
-        val exp = expiry.toLongOrNull() ?: return null
-        if (exp < clock() || exp > clock() + 120_000L) return null
-        val expected = hmac(envelope)
-        val given = runCatching { signatureHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray() }.getOrNull() ?: return null
-        if (!MessageDigest.isEqual(expected, given)) return null
+        val exp = expiry.toLongOrNull()
+        if (nonce.length !in 8..64 || exp == null || command.isEmpty()) return null to "bad_signature"
+        // Signature first: never leak expiry/replay state for forged envelopes,
+        // and never burn a nonce on one.
+        val given = decodeHex(signatureHex) ?: return null to "bad_signature"
+        if (!MessageDigest.isEqual(hmac(envelope), given)) return null to "bad_signature"
+        val now = clock()
+        // Relay issues expiry = issue+120s. Allow 5s transit/clock jitter past
+        // expiry and 30s of residual offset error on the future side.
+        if (exp < now - 5_000L || exp > now + 150_000L) return null to "expired_or_clock_skew"
+        if (nonce in seenNonces) return null to "replayed_nonce"
         seenNonces.add(nonce); if (seenNonces.size > 512) seenNonces.remove(seenNonces.first())
-        return CommandParser.parse(command)
+        val parsed = CommandParser.parse(command) ?: return null to "unknown_command"
+        return parsed to null
+    }
+
+    fun verify(envelope: String, signatureHex: String): BridgeCommand? =
+        verifyDetailed(envelope, signatureHex).first
+
+    private fun decodeHex(s: String): ByteArray? {
+        if (s.length != 64 || s.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return null
+        return ByteArray(32) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     }
     fun sign(envelope: String): String = RelayCrypto.sign(secret, envelope)
     private fun hmac(s: String): ByteArray {

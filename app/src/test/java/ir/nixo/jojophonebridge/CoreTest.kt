@@ -79,20 +79,45 @@ class CoreTest {
         BridgeState.consent.revoke()
         // Valid signature but no consent: refused before touching the browser.
         assertEquals("error:consent_inactive", BridgeState.executeRemote(secret, env, sig))
-        // Forged signature: refused regardless of consent.
+        // Forged signature: refused regardless of consent, with a precise error.
         val env2 = "nonce-remote-2|${System.currentTimeMillis() + 60_000}|snapshot"
-        assertEquals("error:bad_signature_or_expired",
+        assertEquals("error:bad_signature",
             BridgeState.executeRemote(secret, env2, "00".repeat(32)))
+        // A validly signed verb this APK does not know is NOT a bad signature.
+        val env3 = "nonce-remote-3|${System.currentTimeMillis() + 60_000}|futureVerb"
+        assertEquals("error:unknown_command",
+            BridgeState.executeRemote(secret, env3, RelayCrypto.sign(secret, env3)))
     }
     @Test fun hmacReplayAndExpiry() {
         var now = 1_000_000L
         val auth = CommandAuthenticator("secret".toByteArray()) { now }
-        val env = "nonce123|${now + 60_000}|snapshot"
+        val env = "nonce123|${now + 120_000}|snapshot"
         assertEquals(BridgeCommand.Snapshot, auth.verify(env, auth.sign(env)))
-        assertNull(auth.verify(env, auth.sign(env))) // replay
-        val expired = "nonce456|${now - 1}|snapshot"
-        assertNull(auth.verify(expired, auth.sign(expired)))
-        val forged = "nonce789|${now + 60_000}|back"
-        assertNull(auth.verify(forged, "00".repeat(32)))
+        assertEquals("replayed_nonce", auth.verifyDetailed(env, auth.sign(env)).second)
+        val expired = "nonce456|${now - 60_000}|snapshot"
+        assertEquals("expired_or_clock_skew", auth.verifyDetailed(expired, auth.sign(expired)).second)
+        val forged = "nonce789|${now + 120_000}|back"
+        assertEquals("bad_signature", auth.verifyDetailed(forged, "00".repeat(32)).second)
+        // A forged envelope must not burn its nonce: the genuine one still works.
+        assertEquals(BridgeCommand.Back, auth.verify(forged, auth.sign(forged)))
+        // openChrome is a known verb in this APK and verifies cleanly.
+        val chrome = "nonce-open-1|${now + 120_000}|openChrome"
+        assertEquals(BridgeCommand.OpenChrome, auth.verify(chrome, auth.sign(chrome)))
+    }
+    @Test fun skewedPhoneClockUsesRelayOffset() {
+        // Phone wall clock is 10 minutes behind the relay; without correction
+        // every fresh envelope (expiry = relayNow+120s) looks far-future.
+        val relayNow = 1_800_000_000_000L
+        val phoneNow = relayNow - 10 * 60_000L
+        val offset = RelayProtocol.serverClockOffsetMs(relayNow, phoneNow)
+        assertEquals(10 * 60_000L, offset)
+        val auth = CommandAuthenticator("secret".toByteArray()) { phoneNow + (offset ?: 0L) }
+        val env = "nonce-skew-1|${relayNow + 120_000}|openChrome"
+        assertEquals(BridgeCommand.OpenChrome, auth.verify(env, auth.sign(env)))
+        // Absurd server times are refused instead of shifting the clock wildly.
+        assertNull(RelayProtocol.serverClockOffsetMs(0L, phoneNow))
+        assertNull(RelayProtocol.serverClockOffsetMs(phoneNow + 30L * 24 * 60 * 60_000L, phoneNow))
+        assertTrue(RelayProtocol.capabilities.contains("openChrome"))
+        assertTrue(RelayProtocol.capabilities.contains("openUrl"))
     }
 }
