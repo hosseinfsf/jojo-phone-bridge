@@ -7,7 +7,7 @@ Android side app + secure relay so Jojo can act in the phone browser — **brows
 - No command runs without explicit in-app consent; consent lasts 15 minutes, shows a foreground notification with a Stop action, and auto-expires. The relay connection itself only lives inside consent.
 - Password fields are blocked for typing and redacted in snapshots.
 - No screen recording, no keylogging, no event logging; the accessibility tree is read only on an explicit snapshot command.
-- No overlay, SMS, contacts, location, or storage permissions. `allowBackup=false`, cleartext traffic disabled (relay is WSS-only).
+- No SMS, contacts, location, or storage permissions. `SYSTEM_ALERT_WINDOW` is requested only as the Android background-activity-launch exemption so remote `openChrome` can bring Chrome forward — no overlay window is ever drawn; `USE_FULL_SCREEN_INTENT` is the fallback route. `allowBackup=false`, cleartext traffic disabled (relay is WSS-only).
 
 ## Commands
 `tap:x:y`, `tapText:<text>`, `type:<text>`, `scroll:forward|backward`, `snapshot`, `back`, `openChrome`, `openUrl:<https-url>` (https only, no embedded credentials; these two open the browser, so they do not require one already in the foreground — consent + accessibility still apply)
@@ -60,3 +60,16 @@ challenge/hello_ok/command and issues 120s envelopes; the phone judges expiry
 on relay-corrected time, so a skewed phone wall clock no longer rejects fresh
 commands. Phone-side rejection reasons are now precise: `bad_signature`,
 `expired_or_clock_skew`, `replayed_nonce`, `unknown_command`.
+
+## 0.2.3: openChrome background-launch fix
+
+Remote `openChrome` returned `ok:open_chrome` yet Chrome never appeared:
+Android 10+ silently blocks background activity launches from a service, and
+`startActivity()` does not throw. Now the launch only reports ok after a
+browser is verified in the foreground (polled via the accessibility tree).
+Route: direct launch when the "display over other apps" exemption is granted,
+otherwise a full-screen-intent notification (tap to open Chrome). If Chrome
+still is not foreground, the result is
+`error:open_blocked_background:need_overlay_or_fullscreen` and the app shows
+Persian guidance with buttons to both permission settings; the status line
+shows both permission states.

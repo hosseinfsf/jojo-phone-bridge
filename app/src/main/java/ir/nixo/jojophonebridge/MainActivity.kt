@@ -1,6 +1,7 @@
 package ir.nixo.jojophonebridge
 
 import android.Manifest
+import android.app.NotificationManager
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -38,6 +39,20 @@ class MainActivity : Activity() {
         status = text("")
         result = text("").apply { setTextIsSelectable(true) }
         button("۱) فعال‌کردن Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        text("برای اینکه جوجو از راه دور کروم را جلو بیاورد، اندروید یکی از این دو مجوز را می‌خواهد (بدون آن‌ها فرمان openChrome بی‌صدا مسدود می‌شود):")
+        button("مجوز نمایش روی برنامه‌های دیگر (پیشنهادی)") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")))
+        }
+        button("مجوز اعلان تمام‌صفحه") {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                    Uri.parse("package:$packageName")))
+            } else {
+                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+            }
+        }
         button("۲) رضایت ۱۵ دقیقه‌ای و شروع") {
             BridgeState.consent.grant(15)
             startForegroundService(Intent(this, BridgeForegroundService::class.java))
@@ -201,6 +216,9 @@ class MainActivity : Activity() {
         val consent = if (BridgeState.consent.active())
             "فعال (${SnapshotTestUx.persianDigits(BridgeState.consent.remainingSeconds().toInt())} ثانیه)" else "غیرفعال"
         val paired = if (SecretStore(this).isPaired()) "جفت‌شده" else "جفت‌نشده"
-        status.text = "Accessibility: $a11y\nرضایت: $consent\nrelay: ${BridgeState.relayStatus} ($paired)\nآخرین نتیجه: ${BridgeState.lastResult.lineSequence().firstOrNull() ?: ""}"
+        val overlay = if (Settings.canDrawOverlays(this)) "فعال" else "غیرفعال"
+        val fsi = if (Build.VERSION.SDK_INT < 34 ||
+            getSystemService(NotificationManager::class.java).canUseFullScreenIntent()) "فعال" else "غیرفعال"
+        status.text = "Accessibility: $a11y\nرضایت: $consent\nrelay: ${BridgeState.relayStatus} ($paired)\nنمایش روی برنامه‌ها: $overlay — اعلان تمام‌صفحه: $fsi\nآخرین نتیجه: ${BridgeState.lastResult.lineSequence().firstOrNull() ?: ""}"
     }
 }

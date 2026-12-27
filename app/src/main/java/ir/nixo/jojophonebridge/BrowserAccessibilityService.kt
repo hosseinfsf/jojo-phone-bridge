@@ -2,11 +2,17 @@ package ir.nixo.jojophonebridge
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Path
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
@@ -45,8 +51,7 @@ class BrowserAccessibilityService : AccessibilityService() {
         for (pkg in SnapshotTestUx.chromePackages) {
             val launch = packageManager.getLaunchIntentForPackage(pkg) ?: continue
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            try { startActivity(launch); return "ok:open_chrome" }
-            catch (_: ActivityNotFoundException) { /* try next */ }
+            return launchBrowser(launch, "ok:open_chrome")
         }
         return openUrl("https://www.google.com/")
     }
@@ -56,12 +61,83 @@ class BrowserAccessibilityService : AccessibilityService() {
         // Prefer Chrome explicitly; fall back to the default browser.
         for (pkg in SnapshotTestUx.chromePackages + listOf<String?>(null)) {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
             if (pkg != null) intent.setPackage(pkg)
-            try { startActivity(intent); return "ok:open_url" }
-            catch (_: ActivityNotFoundException) { /* try next */ }
+            if (pkg != null && packageManager.getLaunchIntentForPackage(pkg) == null) continue
+            return launchBrowser(intent, "ok:open_url")
         }
         return "error:no_browser"
+    }
+
+    /**
+     * Bring [intent]'s browser to the front and only report ok once a browser
+     * really is the foreground window. Android 10+ background-activity-launch
+     * (BAL) rules silently swallow startActivity() from a service — it used
+     * to return ok:open_chrome while Chrome never appeared and the next
+     * snapshot failed not_a_browser. Routes (BrowserLaunchUx): direct when
+     * the overlay BAL exemption is granted, otherwise a full-screen-intent
+     * notification whose tap/full-screen presentation launches Chrome.
+     */
+    private fun launchBrowser(intent: Intent, okResult: String): String {
+        if (browserInForeground()) {
+            // Already there (openUrl still needs the navigation delivered).
+            runCatching { startActivity(intent) }
+            return okResult
+        }
+        val nm = getSystemService(NotificationManager::class.java)
+        val canFsi = Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()
+        when (BrowserLaunchUx.route(Build.VERSION.SDK_INT, Settings.canDrawOverlays(this), canFsi)) {
+            BrowserLaunchUx.Route.DIRECT -> {
+                try { startActivity(intent) } catch (_: ActivityNotFoundException) { return "error:no_browser" }
+                if (awaitBrowserForeground()) return okResult
+                postFullScreenLaunch(nm, intent)
+            }
+            BrowserLaunchUx.Route.FULL_SCREEN_INTENT -> postFullScreenLaunch(nm, intent)
+            BrowserLaunchUx.Route.DIRECT_THEN_FULL_SCREEN -> {
+                runCatching { startActivity(intent) }
+                if (awaitBrowserForeground(1_500)) return okResult
+                postFullScreenLaunch(nm, intent)
+            }
+        }
+        return if (awaitBrowserForeground(4_000)) okResult else BrowserLaunchUx.BLOCKED
+    }
+
+    private fun browserInForeground(): Boolean =
+        BrowserAllowlist.allows(rootInActiveWindow?.packageName?.toString())
+
+    private fun awaitBrowserForeground(timeoutMs: Long = 3_000): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (browserInForeground()) return true
+            Thread.sleep(200)
+        }
+        return browserInForeground()
+    }
+
+    /** High-importance notification carrying the browser launch as a
+     * full-screen intent. Screen off/locked: Android presents it full-screen
+     * and launches Chrome. Screen on: heads-up — one tap opens Chrome. */
+    private fun postFullScreenLaunch(nm: NotificationManager, intent: Intent) {
+        nm.createNotificationChannel(
+            NotificationChannel(LAUNCH_CHANNEL, "باز کردن مرورگر", NotificationManager.IMPORTANCE_HIGH))
+        val pending = PendingIntent.getActivity(this, 7, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notification = Notification.Builder(this, LAUNCH_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Jojo: باز کردن کروم")
+            .setContentText("برای باز شدن کروم روی این اعلان بزنید.")
+            .setCategory(Notification.CATEGORY_CALL)
+            .setFullScreenIntent(pending, true)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setTimeoutAfter(30_000)
+            .build()
+        nm.notify(LAUNCH_NOTIFICATION_ID, notification)
+    }
+
+    companion object {
+        private const val LAUNCH_CHANNEL = "browser_launch"
+        private const val LAUNCH_NOTIFICATION_ID = 2
     }
 
     private fun tap(x: Int, y: Int): Boolean {

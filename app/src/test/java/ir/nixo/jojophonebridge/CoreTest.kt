@@ -120,4 +120,19 @@ class CoreTest {
         assertTrue(RelayProtocol.capabilities.contains("openChrome"))
         assertTrue(RelayProtocol.capabilities.contains("openUrl"))
     }
+
+    @Test fun browserLaunchRouteAvoidsSilentBackgroundBlock() {
+        // Pre-Android-10: no BAL restriction.
+        assertEquals(BrowserLaunchUx.Route.DIRECT, BrowserLaunchUx.route(28, false, false))
+        // Overlay exemption granted: direct launch is allowed from background.
+        assertEquals(BrowserLaunchUx.Route.DIRECT, BrowserLaunchUx.route(35, true, false))
+        // No overlay but full-screen intent allowed: use the notification route.
+        assertEquals(BrowserLaunchUx.Route.FULL_SCREEN_INTENT, BrowserLaunchUx.route(35, false, true))
+        // Neither: try direct, then still post the full-screen notification.
+        assertEquals(BrowserLaunchUx.Route.DIRECT_THEN_FULL_SCREEN, BrowserLaunchUx.route(35, false, false))
+        // Blocked result renders Persian guidance naming both permissions.
+        val text = SnapshotTestUx.resultText(BrowserLaunchUx.BLOCKED)
+        assertTrue(text.contains("نمایش روی برنامه‌های دیگر"))
+        assertTrue(text.contains("اعلان تمام‌صفحه"))
+    }
 }

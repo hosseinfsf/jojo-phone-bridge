@@ -75,6 +75,25 @@ object CommandParser {
  * Instead: open Chrome first, wait [DELAY_SECONDS] with a Persian countdown,
  * then execute while Chrome is in the foreground.
  */
+/** How a remote openChrome/openUrl may bring a browser to the front.
+ * Android 10+ silently blocks background activity launches (BAL) from a
+ * service: startActivity() returns normally yet nothing appears — exactly
+ * the "ok:open_chrome but Chrome never showed" failure. Exemptions that
+ * work for this app: SYSTEM_ALERT_WINDOW ("display over other apps", we
+ * draw no overlay; it only grants the BAL exemption) or a full-screen
+ * intent notification (heads-up the user taps when the screen is on). */
+object BrowserLaunchUx {
+    enum class Route { DIRECT, FULL_SCREEN_INTENT, DIRECT_THEN_FULL_SCREEN }
+    fun route(sdkInt: Int, canDrawOverlays: Boolean, canUseFullScreenIntent: Boolean): Route = when {
+        sdkInt < 29 || canDrawOverlays -> Route.DIRECT
+        canUseFullScreenIntent -> Route.FULL_SCREEN_INTENT
+        else -> Route.DIRECT_THEN_FULL_SCREEN
+    }
+    const val BLOCKED = "error:open_blocked_background:need_overlay_or_fullscreen"
+    fun guidanceFa(): String =
+        "اندروید باز شدن کروم از پس‌زمینه را مسدود کرد. در برنامه Jojo Phone Bridge دکمه «مجوز نمایش روی برنامه‌های دیگر» را بزنید و فعالش کنید (هیچ پنجره‌ای روی صفحه نمی‌کشیم؛ فقط برای جلو آوردن کروم لازم است)، یا «اعلان تمام‌صفحه» را فعال کنید و روی اعلان بزنید."
+}
+
 object SnapshotTestUx {
     const val DELAY_SECONDS = 5
     /** Tried in order; every entry must stay inside [BrowserAllowlist]. */
@@ -94,6 +113,7 @@ object SnapshotTestUx {
         raw == "error:not_a_browser" -> "مرورگر جلو نبود؛ دوباره دکمه Snapshot را بزنید تا کروم باز شود و بعد از ۵ ثانیه اجرا شود."
         raw == "error:consent_inactive" -> "اول دکمه «رضایت ۱۵ دقیقه‌ای و شروع» را بزنید، بعد Snapshot."
         raw == "error:accessibility_off" -> "Accessibility خاموش است؛ اول آن را برای Jojo Phone Bridge فعال کنید."
+        raw.startsWith("error:open_blocked_background") -> BrowserLaunchUx.guidanceFa()
         raw == "error:no_window" -> "پنجره فعالی پیدا نشد؛ کروم را باز کنید و دوباره Snapshot بزنید."
         else -> "نتیجه: $raw"
     }
@@ -129,7 +149,7 @@ object RelayCrypto {
  * admin token on the other side, so a stolen code alone pairs nothing.
  */
 object RelayProtocol {
-    const val APP_VERSION = "0.2.2"
+    const val APP_VERSION = "0.2.3"
     /** Command verbs this APK actually understands; sent on hello so the relay
      * can refuse newer commands to an old APK instead of letting its parser
      * reject them as a misleading bad_signature_or_expired. */
