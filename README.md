@@ -24,8 +24,12 @@ Android side app so Jojo can act in the phone browser — **browser only**, with
 CI copy is in `ci/android.yml` — copy it to `.github/workflows/android.yml` in GitHub web UI
 (Muse cannot push workflow files), then Actions → Run workflow → download `jojo-phone-bridge-debug` APK.
 
-Install: open APK → enable Accessibility for Jojo Phone Bridge → open Chrome → back to app →
-grant 15-minute consent → Snapshot test should list visible browser text. Stop from app or notification.
+Install: open APK → enable Accessibility for Jojo Phone Bridge → grant 15-minute consent →
+tap **Snapshot**. The button opens Chrome itself, counts down ۵→۱ (button, toast and the
+foreground notification), executes after 5 seconds while Chrome is in front, then returns
+to the app showing the visible browser text. Executing immediately from inside the app
+would always fail with `error:not_a_browser`, because this app — not a browser — is the
+foreground window. Stop from app or notification (Stop also cancels a pending countdown).
 
 ## Status
 MVP: local commands + pairing/auth core. Relay server and Muse-side connector are the next phase;

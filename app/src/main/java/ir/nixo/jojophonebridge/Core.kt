@@ -55,6 +55,36 @@ object CommandParser {
     }
 }
 
+/**
+ * Local Snapshot test UX. The button lives in this app, so executing immediately
+ * always sees this app in the foreground and fails with error:not_a_browser.
+ * Instead: open Chrome first, wait [DELAY_SECONDS] with a Persian countdown,
+ * then execute while Chrome is in the foreground.
+ */
+object SnapshotTestUx {
+    const val DELAY_SECONDS = 5
+    /** Tried in order; every entry must stay inside [BrowserAllowlist]. */
+    val chromePackages = listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev")
+    fun countdownSequence(): List<Int> = (DELAY_SECONDS downTo 1).toList()
+    fun persianDigits(n: Int): String = n.toString().map { c ->
+        if (c in '0'..'9') '۰' + (c - '0') else c
+    }.joinToString("")
+    fun countdownText(secondsRemaining: Int): String =
+        "کروم باز شد؛ Snapshot تا ${persianDigits(secondsRemaining.coerceIn(0, DELAY_SECONDS))} ثانیه دیگر اجرا می‌شود…"
+    fun buttonText(secondsRemaining: Int? = null): String =
+        if (secondsRemaining == null) "Snapshot مرورگر (باز کردن کروم + ۵ ثانیه)"
+        else "در حال اجرا تا ${persianDigits(secondsRemaining.coerceIn(0, DELAY_SECONDS))} ثانیه دیگر…"
+    /** Persian, actionable rendering of a raw execute() result for the test screen. */
+    fun resultText(raw: String): String = when {
+        raw.startsWith("snapshot:") -> "✅ Snapshot انجام شد:\n" + raw.removePrefix("snapshot:").trim()
+        raw == "error:not_a_browser" -> "مرورگر جلو نبود؛ دوباره دکمه Snapshot را بزنید تا کروم باز شود و بعد از ۵ ثانیه اجرا شود."
+        raw == "error:consent_inactive" -> "اول دکمه «رضایت ۱۵ دقیقه‌ای و شروع» را بزنید، بعد Snapshot."
+        raw == "error:accessibility_off" -> "Accessibility خاموش است؛ اول آن را برای Jojo Phone Bridge فعال کنید."
+        raw == "error:no_window" -> "پنجره فعالی پیدا نشد؛ کروم را باز کنید و دوباره Snapshot بزنید."
+        else -> "نتیجه: $raw"
+    }
+}
+
 /** Pairing: phone shows a 6-digit code for 5 minutes; relay exchanges it once for a device secret. */
 class PairingCode(private val clock: () -> Long = System::currentTimeMillis) {
     private var hash: ByteArray? = null

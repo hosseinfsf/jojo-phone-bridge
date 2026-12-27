@@ -21,6 +21,27 @@ class CoreTest {
         assertEquals(BridgeCommand.Scroll(true), CommandParser.parse("scroll:forward"))
         assertNull(CommandParser.parse("tap:-1:2")); assertNull(CommandParser.parse("shell:rm"))
     }
+    @Test fun snapshotTestOpensChromeAndCountsDownInPersian() {
+        assertEquals(5, SnapshotTestUx.DELAY_SECONDS)
+        assertEquals(listOf(5, 4, 3, 2, 1), SnapshotTestUx.countdownSequence())
+        assertEquals("com.android.chrome", SnapshotTestUx.chromePackages.first())
+        // Every Chrome variant we may launch must pass the browser-only gate,
+        // otherwise the delayed snapshot would still fail as not_a_browser.
+        SnapshotTestUx.chromePackages.forEach { assertTrue(BrowserAllowlist.allows(it)) }
+        assertTrue(SnapshotTestUx.countdownText(5).contains("۵ ثانیه"))
+        assertTrue(SnapshotTestUx.countdownText(1).contains("۱ ثانیه"))
+        assertFalse(SnapshotTestUx.countdownText(5).contains("5"))
+        assertEquals("۷۲۱", SnapshotTestUx.persianDigits(721))
+        assertTrue(SnapshotTestUx.buttonText().contains("۵ ثانیه"))
+        assertTrue(SnapshotTestUx.buttonText(3).contains("۳ ثانیه"))
+    }
+    @Test fun snapshotResultTextIsPersianAndActionable() {
+        assertTrue(SnapshotTestUx.resultText("snapshot:\nExample Domain").startsWith("✅ Snapshot انجام شد"))
+        assertTrue(SnapshotTestUx.resultText("snapshot:\nExample Domain").contains("Example Domain"))
+        assertTrue(SnapshotTestUx.resultText("error:not_a_browser").contains("کروم باز شود"))
+        assertTrue(SnapshotTestUx.resultText("error:consent_inactive").contains("رضایت"))
+        assertTrue(SnapshotTestUx.resultText("error:accessibility_off").contains("Accessibility"))
+    }
     @Test fun pairingSingleUse() {
         val p = PairingCode(); val code = p.issue()
         assertTrue(p.consume(code)); assertFalse(p.consume(code))
