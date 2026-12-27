@@ -2,7 +2,10 @@ package ir.nixo.jojophonebridge
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Path
+import android.net.Uri
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -17,6 +20,14 @@ class BrowserAccessibilityService : AccessibilityService() {
     }
 
     fun execute(command: BridgeCommand): String {
+        // openChrome/openUrl are the way INTO a browser, so they must not
+        // require a browser already in the foreground. Consent + accessibility
+        // gates in BridgeState still apply before this is reached.
+        when (command) {
+            BridgeCommand.OpenChrome -> return openChrome()
+            is BridgeCommand.OpenUrl -> return openUrl(command.url)
+            else -> {}
+        }
         val root = rootInActiveWindow ?: return "error:no_window"
         if (!BrowserAllowlist.allows(root.packageName?.toString())) return "error:not_a_browser"
         return when (command) {
@@ -25,8 +36,32 @@ class BrowserAccessibilityService : AccessibilityService() {
             is BridgeCommand.TypeText -> typeText(root, command.text)
             is BridgeCommand.Scroll -> scroll(root, command.forward)
             BridgeCommand.Snapshot -> snapshot(root)
+            BridgeCommand.OpenChrome, is BridgeCommand.OpenUrl -> "error:unreachable"
             BridgeCommand.Back -> if (performGlobalAction(GLOBAL_ACTION_BACK)) "ok:back" else "error:back_failed"
         }
+    }
+
+    private fun openChrome(): String {
+        for (pkg in SnapshotTestUx.chromePackages) {
+            val launch = packageManager.getLaunchIntentForPackage(pkg) ?: continue
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            try { startActivity(launch); return "ok:open_chrome" }
+            catch (_: ActivityNotFoundException) { /* try next */ }
+        }
+        return openUrl("https://www.google.com/")
+    }
+
+    private fun openUrl(url: String): String {
+        if (!CommandParser.validHttpsUrl(url)) return "error:invalid_url"
+        // Prefer Chrome explicitly; fall back to the default browser.
+        for (pkg in SnapshotTestUx.chromePackages + listOf<String?>(null)) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (pkg != null) intent.setPackage(pkg)
+            try { startActivity(intent); return "ok:open_url" }
+            catch (_: ActivityNotFoundException) { /* try next */ }
+        }
+        return "error:no_browser"
     }
 
     private fun tap(x: Int, y: Int): Boolean {

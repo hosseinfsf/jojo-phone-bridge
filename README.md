@@ -10,7 +10,7 @@ Android side app + secure relay so Jojo can act in the phone browser — **brows
 - No overlay, SMS, contacts, location, or storage permissions. `allowBackup=false`, cleartext traffic disabled (relay is WSS-only).
 
 ## Commands
-`tap:x:y`, `tapText:<text>`, `type:<text>`, `scroll:forward|backward`, `snapshot`, `back`
+`tap:x:y`, `tapText:<text>`, `type:<text>`, `scroll:forward|backward`, `snapshot`, `back`, `openChrome`, `openUrl:<https-url>` (https only, no embedded credentials; these two open the browser, so they do not require one already in the foreground — consent + accessibility still apply)
 (local test buttons in the app exercise these on the open browser; the same commands arrive remotely through the relay).
 
 ## Secure relay (`relay/`)

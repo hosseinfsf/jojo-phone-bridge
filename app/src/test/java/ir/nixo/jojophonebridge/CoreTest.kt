@@ -20,6 +20,13 @@ class CoreTest {
         assertEquals(BridgeCommand.TypeText("سلام"), CommandParser.parse("type:سلام"))
         assertEquals(BridgeCommand.Scroll(true), CommandParser.parse("scroll:forward"))
         assertNull(CommandParser.parse("tap:-1:2")); assertNull(CommandParser.parse("shell:rm"))
+        assertEquals(BridgeCommand.OpenChrome, CommandParser.parse("openChrome"))
+        assertEquals(BridgeCommand.OpenUrl("https://example.com/a?b=1"),
+            CommandParser.parse("openUrl:https://example.com/a?b=1"))
+        assertNull(CommandParser.parse("openUrl:http://example.com/"))
+        assertNull(CommandParser.parse("openUrl:https://user:pass@example.com/"))
+        assertNull(CommandParser.parse("openUrl:javascript:alert(1)"))
+        assertNull(CommandParser.parse("openUrl:https://localhost/"))
     }
     @Test fun snapshotTestOpensChromeAndCountsDownInPersian() {
         assertEquals(5, SnapshotTestUx.DELAY_SECONDS)

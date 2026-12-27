@@ -38,7 +38,7 @@ RELAY_URL=https://<دامنه> ADMIN_TOKEN=... node tools/send-command.mjs --sta
 RELAY_URL=https://<دامنه> ADMIN_TOKEN=... node tools/send-command.mjs snapshot
 ```
 
-فرمان‌ها: `snapshot`، `back`، `scroll:forward|backward`، `tap:x:y`، `tapText:<متن>`، `type:<متن>` — فقط روی مرورگر جلو، فقط با رضایت فعال، فیلد رمز عبور همیشه مسدود.
+فرمان‌ها: `snapshot`، `back`، `scroll:forward|backward`، `tap:x:y`، `tapText:<متن>`، `type:<متن>`، `openChrome`، `openUrl:<https-url>` — فقط با رضایت فعال، فیلد رمز عبور همیشه مسدود. `openChrome`/`openUrl` مرورگر را باز می‌کنند (فقط https، بدون رمز داخل آدرس) و لازم نیست مرورگر از قبل جلو باشد؛ بقیه فقط روی مرورگر جلو اجرا می‌شوند.
 
 ## API
 

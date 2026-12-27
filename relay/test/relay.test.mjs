@@ -80,6 +80,12 @@ test("command validation mirrors the Android parser", () => {
   assert.ok(!validCommand("tap:99999:1"));
   assert.ok(!validCommand("tapText:  "));
   assert.ok(!validCommand(""));
+  assert.ok(validCommand("openChrome"));
+  assert.ok(validCommand("openUrl:https://example.com/path?q=1"));
+  assert.ok(!validCommand("openUrl:http://example.com/"));
+  assert.ok(!validCommand("openUrl:https://user:pass@example.com/"));
+  assert.ok(!validCommand("openUrl:javascript:alert(1)"));
+  assert.ok(!validCommand("openUrl:https://localhost/"));
 });
 
 test("admin API requires the token; health is public", async (t) => {

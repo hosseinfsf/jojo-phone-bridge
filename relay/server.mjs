@@ -30,7 +30,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { WebSocketServer } from "ws";
 
-const COMMAND_RE = /^(snapshot|back|scroll:(forward|backward)|tap:\d{1,5}:\d{1,5}|tapText:.+|type:.*)$/s;
+const COMMAND_RE = /^(snapshot|back|openChrome|openUrl:https:\/\/[^\s]+|scroll:(forward|backward)|tap:\d{1,5}:\d{1,5}|tapText:.+|type:.*)$/s;
 
 export function validCommand(command) {
   if (typeof command !== "string" || command.length === 0 || command.length > 2000) return false;
@@ -40,6 +40,10 @@ export function validCommand(command) {
     if (!(x >= 0 && x <= 10000 && y >= 0 && y <= 10000)) return false;
   }
   if (command.startsWith("tapText:") && command.slice(8).trim() === "") return false;
+  if (command.startsWith("openUrl:")) {
+    let u; try { u = new URL(command.slice(8)); } catch { return false; }
+    if (u.protocol !== "https:" || !u.hostname.includes(".") || u.username || u.password) return false;
+  }
   return true;
 }
 
@@ -71,7 +75,7 @@ export function createRelay(options = {}) {
   }
   if (commandToken && commandToken.length < 32) throw new Error("COMMAND_TOKEN must be >=32 chars");
   const commandAllow = new Set(
-    (options.commandAllow ?? process.env.COMMAND_ALLOW ?? "snapshot,back,scroll,tap,tapText,type")
+    (options.commandAllow ?? process.env.COMMAND_ALLOW ?? "snapshot,back,scroll,tap,tapText,type,openChrome,openUrl")
       .split(",").map((v) => v.trim()).filter(Boolean),
   );
   const commandRateLimit = options.commandRateLimit ?? 120; // per minute, command role

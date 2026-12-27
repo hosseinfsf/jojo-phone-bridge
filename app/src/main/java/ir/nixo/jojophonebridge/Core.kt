@@ -31,15 +31,19 @@ sealed class BridgeCommand {
     data class Scroll(val forward: Boolean) : BridgeCommand()
     object Snapshot : BridgeCommand()
     object Back : BridgeCommand()
+    object OpenChrome : BridgeCommand()
+    data class OpenUrl(val url: String) : BridgeCommand()
 }
 
 object CommandParser {
-    // Wire format: tap:x:y | tapText:<text> | type:<text> | scroll:forward|backward | snapshot | back
+    // Wire format: tap:x:y | tapText:<text> | type:<text> | scroll:forward|backward | snapshot | back | openChrome | openUrl:<https-url>
     fun parse(raw: String): BridgeCommand? {
         val s = raw.trim(); if (s.isEmpty() || s.length > 2000) return null
         return when {
             s == "snapshot" -> BridgeCommand.Snapshot
             s == "back" -> BridgeCommand.Back
+            s == "openChrome" -> BridgeCommand.OpenChrome
+            s.startsWith("openUrl:") -> s.removePrefix("openUrl:").takeIf { validHttpsUrl(it) }?.let { BridgeCommand.OpenUrl(it) }
             s == "scroll:forward" -> BridgeCommand.Scroll(true)
             s == "scroll:backward" -> BridgeCommand.Scroll(false)
             s.startsWith("tapText:") -> s.removePrefix("tapText:").takeIf { it.isNotBlank() }?.let { BridgeCommand.TapText(it) }
@@ -52,6 +56,16 @@ object CommandParser {
             }
             else -> null
         }
+    }
+    /** Only https, real host, no embedded credentials (user:pass@), no spaces/controls. */
+    fun validHttpsUrl(url: String): Boolean {
+        if (!url.startsWith("https://") || url.length > 1500) return false
+        if (url.any { it.isWhitespace() || it.isISOControl() }) return false
+        val authority = url.removePrefix("https://").substringBefore('/').substringBefore('?').substringBefore('#')
+        if (authority.isEmpty() || '@' in authority) return false
+        val host = authority.substringBefore(':')
+        return host.contains('.') && host.all { it.isLetterOrDigit() || it in ".-" } &&
+            !host.startsWith('.') && !host.endsWith('.')
     }
 }
 
