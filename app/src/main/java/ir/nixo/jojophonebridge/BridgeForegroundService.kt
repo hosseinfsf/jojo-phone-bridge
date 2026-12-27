@@ -15,7 +15,7 @@ import android.os.IBinder
 class BridgeForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { BridgeState.consent.revoke(); stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_STOP) { RelayClient.stop(); BridgeState.consent.revoke(); stopSelf(); return START_NOT_STICKY }
         val notification = buildNotification(this, DEFAULT_TEXT)
         if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(NOTIFICATION_ID, notification)

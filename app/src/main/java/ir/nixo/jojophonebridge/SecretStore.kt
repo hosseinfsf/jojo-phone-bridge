@@ -35,5 +35,15 @@ class SecretStore(context: Context) {
             cipher.doFinal(Base64.decode(data, Base64.NO_WRAP))
         }.getOrNull()
     }
+    // Non-secret pairing metadata (the secret itself stays Keystore-encrypted above).
+    fun saveDeviceId(id: String) { prefs.edit().putString("deviceId", id).apply() }
+    fun loadDeviceId(): String? = prefs.getString("deviceId", null)
+    fun saveRelayUrl(url: String) { prefs.edit().putString("relayUrl", url).apply() }
+    fun loadRelayUrl(): String? = prefs.getString("relayUrl", null)
+    fun isPaired(): Boolean = loadDeviceId() != null && loadSecret() != null
+    /** Forget pairing (secret + device id); keep the relay URL for re-pairing. */
+    fun clearPairing() {
+        prefs.edit().remove("iv").remove("secret").remove("deviceId").apply()
+    }
     fun clear() { prefs.edit().clear().apply() }
 }

@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Secure WSS relay for Jojo Phone Bridge: pairing, HMAC-signed commands, signed results.","engines":{"node":">=20"},"name":"jojo-phone-bridge-relay","private":true,"scripts":{"start":"node server.mjs","test":"node --test test/*.test.mjs"},"type":"module","version":"0.2.0"}

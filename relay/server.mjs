@@ -1,0 +1,353 @@
+// Jojo Phone Bridge relay.
+//
+// Trust model:
+// - The phone only ever dials OUT to this relay over WSS (TLS terminated by
+//   the host, e.g. Railway). No listening port on the phone.
+// - Pairing: phone asks for a 6-digit code (5 min, single use), the user
+//   reads it from the phone screen, and only an ADMIN_TOKEN holder can
+//   complete pairing with that code. The relay then issues a random
+//   32-byte device secret; the phone stores it encrypted (Android Keystore)
+//   and proves possession before the pairing is committed.
+// - Every command is an envelope `nonce|expiryEpochMs|command` signed with
+//   HMAC-SHA256(deviceSecret). The phone rejects bad signatures, expired
+//   envelopes (>2 min), replayed nonces, and anything while user consent
+//   is inactive or a non-browser app is in the foreground.
+// - Results are signed back: HMAC(deviceSecret, `result|id|result`).
+// - Device secrets at rest are AES-256-GCM encrypted with RELAY_MASTER_KEY.
+//   Without DB_PATH + RELAY_MASTER_KEY the relay is in-memory only and a
+//   restart requires re-pairing (safe default, never plaintext on disk).
+//
+// The relay never logs pairing codes, secrets, commands, or results.
+
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { WebSocketServer } from "ws";
+
+const COMMAND_RE = /^(snapshot|back|scroll:(forward|backward)|tap:\d{1,5}:\d{1,5}|tapText:.+|type:.*)$/s;
+
+export function validCommand(command) {
+  if (typeof command !== "string" || command.length === 0 || command.length > 2000) return false;
+  if (!COMMAND_RE.test(command)) return false;
+  if (command.startsWith("tap:")) {
+    const [, x, y] = command.split(":").map(Number);
+    if (!(x >= 0 && x <= 10000 && y >= 0 && y <= 10000)) return false;
+  }
+  if (command.startsWith("tapText:") && command.slice(8).trim() === "") return false;
+  return true;
+}
+
+export function hmacHex(secret, message) {
+  return crypto.createHmac("sha256", secret).update(message, "utf8").digest("hex");
+}
+
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function parseMasterKey(raw) {
+  if (!raw) return null;
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, "hex");
+  const buf = Buffer.from(raw, "base64");
+  if (buf.length === 32) return buf;
+  throw new Error("RELAY_MASTER_KEY must be 32 bytes (64 hex chars or base64)");
+}
+
+export function createRelay(options = {}) {
+  const adminToken = options.adminToken ?? process.env.ADMIN_TOKEN ?? "";
+  if (adminToken.length < 16) throw new Error("ADMIN_TOKEN must be set (>=16 chars)");
+  const masterKey = parseMasterKey(options.masterKey ?? process.env.RELAY_MASTER_KEY);
+  const dbPath = options.dbPath ?? process.env.DB_PATH ?? "";
+  if (dbPath && !masterKey) throw new Error("DB_PATH requires RELAY_MASTER_KEY (secrets are never stored in plaintext)");
+  const commandTimeoutMs = options.commandTimeoutMs ?? 20_000;
+  const now = options.now ?? Date.now;
+
+  /** deviceId -> { secret: Buffer, createdAt, lastSeenAt, ws: WebSocket|null } */
+  const devices = new Map();
+  /** codeHash -> { ws, expiresAt, attempts } */
+  const pairingSessions = new Map();
+  /** deviceId -> { secret, ws, expiresAt } awaiting phone ack */
+  const pendingPairings = new Map();
+  /** commandId -> { resolve, reject, timer, deviceId } */
+  const pendingCommands = new Map();
+  /** ip -> [timestamps] for pair_start rate limiting */
+  const pairStartLog = new Map();
+
+  // ---- encrypted persistence -------------------------------------------------
+  function persist() {
+    if (!dbPath) return;
+    const plain = JSON.stringify([...devices.entries()].map(([id, d]) => ({
+      id, secret: d.secret.toString("base64"), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
+    })));
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", masterKey, iv);
+    const data = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+    const blob = JSON.stringify({
+      v: 1, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"),
+      data: data.toString("base64"),
+    });
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const tmp = `${dbPath}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, blob, { mode: 0o600 });
+    fs.renameSync(tmp, dbPath);
+  }
+
+  function load() {
+    if (!dbPath || !fs.existsSync(dbPath)) return;
+    const blob = JSON.parse(fs.readFileSync(dbPath, "utf8"));
+    const decipher = crypto.createDecipheriv("aes-256-gcm", masterKey, Buffer.from(blob.iv, "base64"));
+    decipher.setAuthTag(Buffer.from(blob.tag, "base64"));
+    const plain = Buffer.concat([decipher.update(Buffer.from(blob.data, "base64")), decipher.final()]).toString("utf8");
+    for (const d of JSON.parse(plain)) {
+      devices.set(d.id, { secret: Buffer.from(d.secret, "base64"), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, ws: null });
+    }
+  }
+  load();
+
+  // ---- helpers ---------------------------------------------------------------
+  function send(ws, obj) {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+  }
+
+  function isAdmin(req) {
+    const header = req.headers.authorization ?? "";
+    return header.startsWith("Bearer ") && timingSafeEqualStr(header.slice(7), adminToken);
+  }
+
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let size = 0;
+      const chunks = [];
+      req.on("data", (c) => {
+        size += c.length;
+        if (size > 16_384) { reject(new Error("body_too_large")); req.destroy(); return; }
+        chunks.push(c);
+      });
+      req.on("end", () => {
+        try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); }
+        catch { reject(new Error("bad_json")); }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  function json(res, status, obj) {
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(JSON.stringify(obj));
+  }
+
+  function onlineDevice(deviceId) {
+    if (deviceId) {
+      const d = devices.get(deviceId);
+      return d?.ws && d.ws.readyState === d.ws.OPEN ? [deviceId, d] : null;
+    }
+    const online = [...devices.entries()].filter(([, d]) => d.ws?.readyState === d.ws.OPEN);
+    return online.length === 1 ? online[0] : null;
+  }
+
+  async function sendCommand(deviceId, command) {
+    if (!validCommand(command)) throw Object.assign(new Error("invalid_command"), { status: 400 });
+    const found = onlineDevice(deviceId);
+    if (!found) throw Object.assign(new Error(deviceId ? "device_offline" : "no_single_online_device"), { status: 409 });
+    const [id, device] = found;
+    const commandId = crypto.randomUUID();
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const envelope = `${nonce}|${now() + 60_000}|${command}`;
+    const signature = hmacHex(device.secret, envelope);
+    const result = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingCommands.delete(commandId);
+        reject(Object.assign(new Error("command_timeout"), { status: 504 }));
+      }, commandTimeoutMs);
+      pendingCommands.set(commandId, { resolve, reject, timer, deviceId: id });
+    });
+    send(device.ws, { type: "command", id: commandId, envelope, signature });
+    return { deviceId: id, result: await result };
+  }
+
+  // ---- HTTP API ---------------------------------------------------------------
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://relay.local");
+    try {
+      if (req.method === "GET" && url.pathname === "/health") {
+        return json(res, 200, { ok: true, service: "jojo-phone-bridge-relay" });
+      }
+      if (!url.pathname.startsWith("/api/")) return json(res, 404, { error: "not_found" });
+      if (!isAdmin(req)) return json(res, 401, { error: "unauthorized" });
+
+      if (req.method === "GET" && url.pathname === "/api/status") {
+        return json(res, 200, {
+          devices: [...devices.entries()].map(([id, d]) => ({
+            id, online: d.ws?.readyState === d.ws.OPEN, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
+          })),
+          pairingSessions: pairingSessions.size,
+        });
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/pair") {
+        const { code } = await readBody(req);
+        if (typeof code !== "string" || !/^\d{6}$/.test(code)) return json(res, 400, { error: "bad_code_format" });
+        const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+        const session = pairingSessions.get(codeHash);
+        if (!session || now() > session.expiresAt) {
+          pairingSessions.delete(codeHash);
+          return json(res, 404, { error: "code_not_found_or_expired" });
+        }
+        session.attempts += 1;
+        if (session.attempts > 5) {
+          pairingSessions.delete(codeHash);
+          return json(res, 429, { error: "too_many_attempts" });
+        }
+        pairingSessions.delete(codeHash); // single use
+        const deviceId = crypto.randomUUID();
+        const secret = crypto.randomBytes(32);
+        pendingPairings.set(deviceId, { secret, ws: session.ws, expiresAt: now() + 30_000 });
+        send(session.ws, { type: "paired", deviceId, secret: secret.toString("base64") });
+        return json(res, 200, { deviceId, status: "awaiting_phone_ack" });
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/command") {
+        const { command, deviceId } = await readBody(req);
+        const out = await sendCommand(deviceId, command);
+        return json(res, 200, out);
+      }
+
+      const revoke = url.pathname.match(/^\/api\/devices\/([\w-]+)$/);
+      if (req.method === "DELETE" && revoke) {
+        const device = devices.get(revoke[1]);
+        if (!device) return json(res, 404, { error: "device_not_found" });
+        device.ws?.close(4001, "revoked");
+        devices.delete(revoke[1]);
+        persist();
+        return json(res, 200, { revoked: revoke[1] });
+      }
+
+      return json(res, 404, { error: "not_found" });
+    } catch (err) {
+      return json(res, err.status ?? 500, { error: err.message ?? "internal_error" });
+    }
+  });
+
+  // ---- WebSocket (phone side) --------------------------------------------------
+  const wss = new WebSocketServer({ server, path: "/ws/device", maxPayload: 65_536 });
+
+  wss.on("connection", (ws, req) => {
+    ws.isAlive = true;
+    ws.on("pong", () => { ws.isAlive = true; });
+    const challenge = crypto.randomBytes(16).toString("hex");
+    ws.challenge = challenge;
+    ws.deviceId = null;
+    send(ws, { type: "challenge", nonce: challenge });
+
+    ws.on("message", (raw) => {
+      let msg;
+      try { msg = JSON.parse(raw.toString("utf8")); } catch { return send(ws, { type: "error", error: "bad_json" }); }
+      if (!msg || typeof msg.type !== "string") return send(ws, { type: "error", error: "bad_message" });
+
+      if (msg.type === "pair_start") {
+        const ip = req.socket.remoteAddress ?? "unknown";
+        const recent = (pairStartLog.get(ip) ?? []).filter((t) => now() - t < 60_000);
+        if (recent.length >= 5) return send(ws, { type: "error", error: "rate_limited" });
+        recent.push(now());
+        pairStartLog.set(ip, recent);
+        const code = String(100000 + crypto.randomInt(900000));
+        const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+        pairingSessions.set(codeHash, { ws, expiresAt: now() + 5 * 60_000, attempts: 0 });
+        return send(ws, { type: "pair_code", code, expiresInSeconds: 300 });
+      }
+
+      if (msg.type === "paired_ack") {
+        const pending = pendingPairings.get(msg.deviceId);
+        if (!pending || pending.ws !== ws || now() > pending.expiresAt) {
+          pendingPairings.delete(msg.deviceId);
+          return send(ws, { type: "error", error: "pairing_not_pending" });
+        }
+        const expected = hmacHex(pending.secret, `paired|${msg.deviceId}|${challenge}`);
+        if (!timingSafeEqualStr(msg.proof ?? "", expected)) return send(ws, { type: "error", error: "bad_proof" });
+        pendingPairings.delete(msg.deviceId);
+        devices.set(msg.deviceId, { secret: pending.secret, createdAt: now(), lastSeenAt: now(), ws });
+        ws.deviceId = msg.deviceId;
+        persist();
+        return send(ws, { type: "hello_ok", deviceId: msg.deviceId, paired: true });
+      }
+
+      if (msg.type === "hello") {
+        const device = devices.get(msg.deviceId);
+        if (!device) return send(ws, { type: "error", error: "unknown_device" });
+        const expected = hmacHex(device.secret, `hello|${msg.deviceId}|${challenge}`);
+        if (!timingSafeEqualStr(msg.proof ?? "", expected)) return send(ws, { type: "error", error: "bad_proof" });
+        if (device.ws && device.ws !== ws) device.ws.close(4002, "replaced");
+        device.ws = ws;
+        device.lastSeenAt = now();
+        ws.deviceId = msg.deviceId;
+        persist();
+        return send(ws, { type: "hello_ok", deviceId: msg.deviceId });
+      }
+
+      if (msg.type === "result") {
+        const pending = pendingCommands.get(msg.id);
+        if (!pending || pending.deviceId !== ws.deviceId) return;
+        const device = devices.get(ws.deviceId);
+        const result = typeof msg.result === "string" ? msg.result.slice(0, 20_000) : "";
+        const expected = hmacHex(device.secret, `result|${msg.id}|${result}`);
+        pendingCommands.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (!timingSafeEqualStr(msg.signature ?? "", expected)) {
+          return pending.reject(Object.assign(new Error("bad_result_signature"), { status: 502 }));
+        }
+        device.lastSeenAt = now();
+        return pending.resolve(result);
+      }
+
+      return send(ws, { type: "error", error: "unknown_type" });
+    });
+
+    ws.on("close", () => {
+      for (const [hash, session] of pairingSessions) if (session.ws === ws) pairingSessions.delete(hash);
+      if (ws.deviceId) {
+        const device = devices.get(ws.deviceId);
+        if (device?.ws === ws) device.ws = null;
+      }
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (!ws.isAlive) { ws.terminate(); continue; }
+      ws.isAlive = false;
+      ws.ping();
+    }
+    for (const [hash, s] of pairingSessions) if (now() > s.expiresAt) pairingSessions.delete(hash);
+    for (const [id, p] of pendingPairings) if (now() > p.expiresAt) pendingPairings.delete(id);
+  }, 30_000);
+  heartbeat.unref();
+
+  return {
+    server,
+    wss,
+    devices,
+    listen(port = Number(process.env.PORT ?? 8080), host = "0.0.0.0") {
+      return new Promise((resolve) => server.listen(port, host, () => resolve(server.address())));
+    },
+    async close() {
+      clearInterval(heartbeat);
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise((resolve) => wss.close(resolve));
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const relay = createRelay();
+  const address = await relay.listen();
+  console.log(`jojo-phone-bridge relay listening on ${address.address}:${address.port}`);
+}

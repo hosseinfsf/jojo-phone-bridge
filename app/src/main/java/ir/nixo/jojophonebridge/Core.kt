@@ -101,6 +101,44 @@ class PairingCode(private val clock: () -> Long = System::currentTimeMillis) {
     private fun sha256(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray())
 }
 
+/** HMAC-SHA256 hex over UTF-8 text; shared by command envelopes and relay proofs. */
+object RelayCrypto {
+    fun sign(secret: ByteArray, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256"); mac.init(SecretKeySpec(secret, "HmacSHA256"))
+        return mac.doFinal(message.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * Relay wire protocol (see relay/server.mjs). The phone only dials out over
+ * WSS; pairing needs a 6-digit code shown on this screen plus the relay
+ * admin token on the other side, so a stolen code alone pairs nothing.
+ */
+object RelayProtocol {
+    /** Only wss:// (TLS) relays; cleartext is refused even before Android's own block. */
+    fun validRelayUrl(url: String): Boolean {
+        val u = url.trim()
+        return u.startsWith("wss://") && u.length > 10 && !u.contains(' ') &&
+            u.removePrefix("wss://").substringBefore('/').contains('.')
+    }
+    /** ws endpoint for a relay base URL the user pastes (https or wss, with or without path). */
+    fun deviceEndpoint(url: String): String {
+        var u = url.trim().removeSuffix("/")
+        if (u.startsWith("https://")) u = "wss://" + u.removePrefix("https://")
+        if (!u.endsWith("/ws/device")) u += "/ws/device"
+        return u
+    }
+    fun helloProof(secret: ByteArray, deviceId: String, challenge: String) =
+        RelayCrypto.sign(secret, "hello|$deviceId|$challenge")
+    fun pairedAckProof(secret: ByteArray, deviceId: String, challenge: String) =
+        RelayCrypto.sign(secret, "paired|$deviceId|$challenge")
+    fun resultSignature(secret: ByteArray, commandId: String, result: String) =
+        RelayCrypto.sign(secret, "result|$commandId|$result")
+    /** Reconnect backoff: 2,4,8,16,30,30… seconds. */
+    fun backoffSeconds(attempt: Int): Long =
+        minOf(30L, 2L shl attempt.coerceIn(0, 4))
+}
+
 /** Every command envelope: nonce|expiryEpochMs|command  +  HMAC-SHA256(secret, envelope) hex. */
 class CommandAuthenticator(private val secret: ByteArray, private val clock: () -> Long = System::currentTimeMillis) {
     private val seenNonces = LinkedHashSet<String>()
@@ -116,7 +154,7 @@ class CommandAuthenticator(private val secret: ByteArray, private val clock: () 
         seenNonces.add(nonce); if (seenNonces.size > 512) seenNonces.remove(seenNonces.first())
         return CommandParser.parse(command)
     }
-    fun sign(envelope: String): String = hmac(envelope).joinToString("") { "%02x".format(it) }
+    fun sign(envelope: String): String = RelayCrypto.sign(secret, envelope)
     private fun hmac(s: String): ByteArray {
         val mac = Mac.getInstance("HmacSHA256"); mac.init(SecretKeySpec(secret, "HmacSHA256"))
         return mac.doFinal(s.toByteArray())

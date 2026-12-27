@@ -46,6 +46,37 @@ class CoreTest {
         val p = PairingCode(); val code = p.issue()
         assertTrue(p.consume(code)); assertFalse(p.consume(code))
     }
+    @Test fun relayProtocolUrlAndProofs() {
+        assertTrue(RelayProtocol.validRelayUrl("wss://relay.example.com"))
+        assertFalse(RelayProtocol.validRelayUrl("ws://relay.example.com"))
+        assertFalse(RelayProtocol.validRelayUrl("wss://localhost"))
+        assertEquals("wss://relay.example.com/ws/device",
+            RelayProtocol.deviceEndpoint("https://relay.example.com/"))
+        assertEquals("wss://relay.example.com/ws/device",
+            RelayProtocol.deviceEndpoint("wss://relay.example.com/ws/device"))
+        val secret = "device-secret".toByteArray()
+        // Proofs must match the relay's HMAC inputs exactly (relay/server.mjs).
+        assertEquals(RelayCrypto.sign(secret, "hello|dev1|abc"),
+            RelayProtocol.helloProof(secret, "dev1", "abc"))
+        assertEquals(RelayCrypto.sign(secret, "paired|dev1|abc"),
+            RelayProtocol.pairedAckProof(secret, "dev1", "abc"))
+        assertEquals(RelayCrypto.sign(secret, "result|cmd1|ok:back"),
+            RelayProtocol.resultSignature(secret, "cmd1", "ok:back"))
+        assertEquals(listOf(2L, 4L, 8L, 16L, 30L, 30L),
+            (0..5).map { RelayProtocol.backoffSeconds(it) })
+    }
+    @Test fun remoteCommandNeedsSignatureAndConsent() {
+        val secret = ByteArray(32) { it.toByte() }
+        val env = "nonce-remote-1|${System.currentTimeMillis() + 60_000}|snapshot"
+        val sig = RelayCrypto.sign(secret, env)
+        BridgeState.consent.revoke()
+        // Valid signature but no consent: refused before touching the browser.
+        assertEquals("error:consent_inactive", BridgeState.executeRemote(secret, env, sig))
+        // Forged signature: refused regardless of consent.
+        val env2 = "nonce-remote-2|${System.currentTimeMillis() + 60_000}|snapshot"
+        assertEquals("error:bad_signature_or_expired",
+            BridgeState.executeRemote(secret, env2, "00".repeat(32)))
+    }
     @Test fun hmacReplayAndExpiry() {
         var now = 1_000_000L
         val auth = CommandAuthenticator("secret".toByteArray()) { now }

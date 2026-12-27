@@ -1,24 +1,27 @@
-# Jojo Phone Bridge (MVP)
+# Jojo Phone Bridge
 
-Android side app so Jojo can act in the phone browser — **browser only**, with explicit consent.
+Android side app + secure relay so Jojo can act in the phone browser — **browser only**, with explicit consent.
 
 ## Safety model
 - Accessibility service is restricted by `packageNames` to browsers (Chrome/Firefox/Edge/Brave/Samsung/Opera/DuckDuckGo), and every command re-checks the foreground package.
-- No command runs without explicit in-app consent; consent lasts 15 minutes, shows a foreground notification with a Stop action, and auto-expires.
+- No command runs without explicit in-app consent; consent lasts 15 minutes, shows a foreground notification with a Stop action, and auto-expires. The relay connection itself only lives inside consent.
 - Password fields are blocked for typing and redacted in snapshots.
 - No screen recording, no keylogging, no event logging; the accessibility tree is read only on an explicit snapshot command.
-- No overlay, SMS, contacts, location, or storage permissions. `allowBackup=false`, cleartext traffic disabled.
+- No overlay, SMS, contacts, location, or storage permissions. `allowBackup=false`, cleartext traffic disabled (relay is WSS-only).
 
 ## Commands
 `tap:x:y`, `tapText:<text>`, `type:<text>`, `scroll:forward|backward`, `snapshot`, `back`
-(local test buttons in the app exercise these on the open browser).
+(local test buttons in the app exercise these on the open browser; the same commands arrive remotely through the relay).
 
-## Secure pairing design (relay not yet deployed)
-1. Phone shows a 6-digit pairing code, valid 5 minutes, single use, stored only as SHA-256.
-2. Relay (WSS only, outbound from phone — no listening port on the phone) exchanges the code once for a random device secret.
-3. Secret is stored encrypted with an Android Keystore AES-GCM key (`SecretStore`).
-4. Each command envelope `nonce|expiryEpochMs|command` is HMAC-SHA256 signed; phone rejects bad signatures, expired envelopes (>2 min window), and replayed nonces (`CommandAuthenticator`, unit-tested).
-5. Consent gate applies after authentication: even a valid signed command is refused when consent is inactive.
+## Secure relay (`relay/`)
+Full guide (Persian): [`relay/README-FA.md`](relay/README-FA.md). In short:
+1. Phone dials **out** to the relay over WSS — no listening port on the phone.
+2. Pairing: phone shows a 6-digit code (5 minutes, single use); only the relay admin token holder can complete pairing with it. The relay issues a random 32-byte device secret, stored Keystore-encrypted on the phone (`SecretStore`), and the phone proves possession before pairing commits.
+3. Each command envelope `nonce|expiryEpochMs|command` is HMAC-SHA256 signed; the phone rejects bad signatures, expired envelopes (>2 min window), and replayed nonces (`CommandAuthenticator`, unit-tested). Results are HMAC-signed back.
+4. Consent gate applies after authentication: even a valid signed command is refused when consent is inactive.
+5. Device secrets at rest on the relay are AES-256-GCM encrypted (`RELAY_MASTER_KEY`); deploy-ready for Railway (root directory `relay`, Volume at `/data`).
+
+Muse-side helper: `relay/tools/send-command.mjs` (`--pair`, `--status`, or a command; token via environment only).
 
 ## Build
 CI copy is in `ci/android.yml` — copy it to `.github/workflows/android.yml` in GitHub web UI
@@ -29,8 +32,17 @@ tap **Snapshot**. The button opens Chrome itself, counts down ۵→۱ (button, t
 foreground notification), executes after 5 seconds while Chrome is in front, then returns
 to the app showing the visible browser text. Executing immediately from inside the app
 would always fail with `error:not_a_browser`, because this app — not a browser — is the
-foreground window. Stop from app or notification (Stop also cancels a pending countdown).
+foreground window. Stop from app or notification (Stop also cancels a pending countdown and disconnects the relay).
+
+Remote use: deploy the relay (see `relay/README-FA.md`), grant consent, enter the
+`wss://…` relay address in the app, tap **اتصال به relay / جفت‌سازی**, and give Jojo the
+6-digit code shown on the phone. After pairing, granting consent auto-connects.
+
+## Tests
+- Relay: `cd relay && npm install && npm test` (9 tests: pairing, HMAC round-trip, forged-result rejection, revoke, encrypted persistence).
+- Android unit tests run in CI (`gradle testDebugUnitTest assembleDebug`).
 
 ## Status
-MVP: local commands + pairing/auth core. Relay server and Muse-side connector are the next phase;
-do not treat this as remote control until the relay is deployed and tested end to end.
+Local commands verified on-device (real Chrome snapshot). Relay server + Android client
+implemented and unit/integration tested; end-to-end remote control still needs the relay
+deployed (Railway) and one live pairing + command test on the phone.
