@@ -41,6 +41,15 @@ class SecretStore(context: Context) {
     fun saveRelayUrl(url: String) { prefs.edit().putString("relayUrl", url).apply() }
     fun loadRelayUrl(): String? = prefs.getString("relayUrl", null)
     fun isPaired(): Boolean = loadDeviceId() != null && loadSecret() != null
+    /** Stable non-secret id for pairing sessions: lets the relay return the
+     * SAME 6-digit code (with its remaining time) after a reconnect instead
+     * of minting a new one every time the socket drops. */
+    fun pairingClientId(): String {
+        prefs.getString("pairingClientId", null)?.let { return it }
+        val id = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("pairingClientId", id).apply()
+        return id
+    }
     /** Forget pairing (secret + device id); keep the relay URL for re-pairing. */
     fun clearPairing() {
         prefs.edit().remove("iv").remove("secret").remove("deviceId").apply()

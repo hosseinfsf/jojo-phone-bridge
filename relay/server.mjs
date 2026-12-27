@@ -3,7 +3,11 @@
 // Trust model:
 // - The phone only ever dials OUT to this relay over WSS (TLS terminated by
 //   the host, e.g. Railway). No listening port on the phone.
-// - Pairing: phone asks for a 6-digit code (5 min, single use), the user
+// - Pairing: phone asks for a 6-digit code (5 min, single use). The code is
+//   STABLE for that phone (keyed by its non-secret pairing clientId) until
+//   it expires, is used, or the user explicitly asks for a new one — a
+//   socket drop/reconnect re-delivers the same code with its remaining
+//   time instead of minting a different one. The user
 //   reads it from the phone screen, and only an ADMIN_TOKEN holder can
 //   complete pairing with that code. The relay then issues a random
 //   32-byte device secret; the phone stores it encrypted (Android Keystore)
@@ -104,8 +108,11 @@ export function createRelay(options = {}) {
 
   /** deviceId -> { secret: Buffer, createdAt, lastSeenAt, ws: WebSocket|null } */
   const devices = new Map();
-  /** codeHash -> { ws, expiresAt, attempts } */
+  /** codeHash -> { ws, code, clientId, expiresAt, attempts } (code kept in
+   * memory only so the same code can be re-delivered on reconnect) */
   const pairingSessions = new Map();
+  /** pairing clientId -> codeHash, for stable-code lookup */
+  const pairingByClient = new Map();
   /** deviceId -> { secret, ws, expiresAt } awaiting phone ack */
   const pendingPairings = new Map();
   /** commandId -> { resolve, reject, timer, deviceId } */
@@ -280,6 +287,9 @@ export function createRelay(options = {}) {
           return json(res, 429, { error: "too_many_attempts" });
         }
         pairingSessions.delete(codeHash); // single use
+        if (session.clientId && pairingByClient.get(session.clientId) === codeHash) {
+          pairingByClient.delete(session.clientId);
+        }
         const deviceId = crypto.randomUUID();
         const secret = crypto.randomBytes(32);
         pendingPairings.set(deviceId, { secret, ws: session.ws, expiresAt: now() + 30_000 });
@@ -302,6 +312,27 @@ export function createRelay(options = {}) {
         }
         const out = await sendCommand(deviceId, command);
         return json(res, 200, out);
+      }
+
+      // Admin-only stale-device cleanup: remove OFFLINE devices whose
+      // lastSeenAt is older than the threshold (default 30 days). Online
+      // devices are never removed. COMMAND_TOKEN cannot reach this route
+      // (role gate above), so Muse's vault token cannot delete pairings.
+      if (req.method === "POST" && url.pathname === "/api/devices/cleanup") {
+        const body = await readBody(req);
+        const olderThanMs = body.olderThanMs === undefined ? 30 * 24 * 3600_000 : Number(body.olderThanMs);
+        if (!Number.isFinite(olderThanMs) || olderThanMs < 0) {
+          return json(res, 400, { error: "bad_older_than_ms" });
+        }
+        const cutoff = now() - olderThanMs;
+        const removed = [];
+        for (const [id, d] of devices) {
+          if (!isOpen(d.ws) && (d.lastSeenAt ?? 0) <= cutoff) {
+            devices.delete(id); removed.push(id);
+          }
+        }
+        if (removed.length) persist();
+        return json(res, 200, { removed, remaining: devices.size });
       }
 
       const revoke = url.pathname.match(/^\/api\/devices\/([\w-]+)$/);
@@ -337,14 +368,43 @@ export function createRelay(options = {}) {
       if (!msg || typeof msg.type !== "string") return send(ws, { type: "error", error: "bad_message" });
 
       if (msg.type === "pair_start") {
+        const clientId = typeof msg.clientId === "string" && /^[\w-]{8,64}$/.test(msg.clientId)
+          ? msg.clientId : null;
+        // Stable code: same phone reconnecting (or re-tapping connect) gets
+        // the SAME code back with its remaining time, unless it explicitly
+        // asked for a new one (forceNew) or the old code expired.
+        if (clientId && msg.forceNew !== true) {
+          const existingHash = pairingByClient.get(clientId);
+          const existing = existingHash ? pairingSessions.get(existingHash) : null;
+          if (existing && now() < existing.expiresAt) {
+            existing.ws = ws; // rebind: pairing completes to this socket
+            return send(ws, {
+              type: "pair_code", code: existing.code,
+              expiresInSeconds: Math.max(1, Math.ceil((existing.expiresAt - now()) / 1000)),
+              serverTimeMs: now(),
+            });
+          }
+          if (existingHash) { pairingSessions.delete(existingHash); pairingByClient.delete(clientId); }
+        }
         const ip = req.socket.remoteAddress ?? "unknown";
         const recent = (pairStartLog.get(ip) ?? []).filter((t) => now() - t < 60_000);
         if (recent.length >= 5) return send(ws, { type: "error", error: "rate_limited" });
         recent.push(now());
         pairStartLog.set(ip, recent);
-        const code = String(100000 + crypto.randomInt(900000));
-        const codeHash = crypto.createHash("sha256").update(code).digest("hex");
-        pairingSessions.set(codeHash, { ws, expiresAt: now() + 5 * 60_000, attempts: 0 });
+        // forceNew (or a fresh start) invalidates this phone's previous code.
+        if (clientId) {
+          const oldHash = pairingByClient.get(clientId);
+          if (oldHash) pairingSessions.delete(oldHash);
+        }
+        let code, codeHash;
+        do {
+          code = String(100000 + crypto.randomInt(900000));
+          codeHash = crypto.createHash("sha256").update(code).digest("hex");
+        } while (pairingSessions.has(codeHash));
+        pairingSessions.set(codeHash, {
+          ws, code, clientId, expiresAt: now() + 5 * 60_000, attempts: 0,
+        });
+        if (clientId) pairingByClient.set(clientId, codeHash);
         return send(ws, { type: "pair_code", code, expiresInSeconds: 300, serverTimeMs: now() });
       }
 
@@ -401,7 +461,9 @@ export function createRelay(options = {}) {
     });
 
     ws.on("close", () => {
-      for (const [hash, session] of pairingSessions) if (session.ws === ws) pairingSessions.delete(hash);
+      // Pairing sessions deliberately survive a socket close so the same
+      // code can be re-delivered on reconnect; the heartbeat prunes them
+      // at expiry and pairing consumes them single-use.
       if (ws.deviceId) {
         const device = devices.get(ws.deviceId);
         if (device?.ws === ws) device.ws = null;
@@ -415,7 +477,12 @@ export function createRelay(options = {}) {
       ws.isAlive = false;
       ws.ping();
     }
-    for (const [hash, s] of pairingSessions) if (now() > s.expiresAt) pairingSessions.delete(hash);
+    for (const [hash, s] of pairingSessions) {
+      if (now() > s.expiresAt) {
+        pairingSessions.delete(hash);
+        if (s.clientId && pairingByClient.get(s.clientId) === hash) pairingByClient.delete(s.clientId);
+      }
+    }
     for (const [id, p] of pendingPairings) if (now() > p.expiresAt) pendingPairings.delete(id);
   }, 30_000);
   heartbeat.unref();

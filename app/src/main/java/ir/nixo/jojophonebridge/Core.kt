@@ -17,8 +17,13 @@ object BrowserAllowlist {
 }
 
 class ConsentSession(private val clock: () -> Long = System::currentTimeMillis) {
+    companion object { val OPTIONS_MINUTES = listOf(15L, 60L, 240L) }
     @Volatile var expiresAt: Long = 0L; private set
-    fun grant(minutes: Long = 15) { require(minutes in 1..60); expiresAt = clock() + minutes * 60_000L }
+    /** Only the durations the user can pick in the UI: 15m / 1h / 4h. */
+    fun grant(minutes: Long = 15) {
+        require(minutes in OPTIONS_MINUTES) { "consent must be 15, 60 or 240 minutes" }
+        expiresAt = clock() + minutes * 60_000L
+    }
     fun revoke() { expiresAt = 0L }
     fun active() = clock() < expiresAt
     fun remainingSeconds() = maxOf(0L, (expiresAt - clock()) / 1000L)
@@ -102,6 +107,18 @@ object SnapshotTestUx {
     fun persianDigits(n: Int): String = n.toString().map { c ->
         if (c in '0'..'9') '۰' + (c - '0') else c
     }.joinToString("")
+    /** Human Persian duration for consent / pairing countdowns: ۳:۵۹:۰۵ یا ۱۴:۳۲. */
+    fun durationText(totalSeconds: Long): String {
+        val s = totalSeconds.coerceAtLeast(0L)
+        val h = s / 3600; val m = (s % 3600) / 60; val sec = s % 60
+        fun two(n: Long) = persianDigits(n.toInt()).padStart(2, '۰')
+        return if (h > 0) "${persianDigits(h.toInt())}:${two(m)}:${two(sec)}"
+        else "${two(m)}:${two(sec)}"
+    }
+    fun consentLabel(minutes: Long): String = when (minutes) {
+        15L -> "۱۵ دقیقه"; 60L -> "۱ ساعت"; 240L -> "۴ ساعت"
+        else -> "${persianDigits(minutes.toInt())} دقیقه"
+    }
     fun countdownText(secondsRemaining: Int): String =
         "کروم باز شد؛ Snapshot تا ${persianDigits(secondsRemaining.coerceIn(0, DELAY_SECONDS))} ثانیه دیگر اجرا می‌شود…"
     fun buttonText(secondsRemaining: Int? = null): String =
@@ -111,7 +128,7 @@ object SnapshotTestUx {
     fun resultText(raw: String): String = when {
         raw.startsWith("snapshot:") -> "✅ Snapshot انجام شد:\n" + raw.removePrefix("snapshot:").trim()
         raw == "error:not_a_browser" -> "مرورگر جلو نبود؛ دوباره دکمه Snapshot را بزنید تا کروم باز شود و بعد از ۵ ثانیه اجرا شود."
-        raw == "error:consent_inactive" -> "اول دکمه «رضایت ۱۵ دقیقه‌ای و شروع» را بزنید، بعد Snapshot."
+        raw == "error:consent_inactive" -> "اول یکی از دکمه‌های رضایت (۱۵ دقیقه / ۱ ساعت / ۴ ساعت) را بزنید، بعد Snapshot."
         raw == "error:accessibility_off" -> "Accessibility خاموش است؛ اول آن را برای Jojo Phone Bridge فعال کنید."
         raw.startsWith("error:open_blocked_background") -> BrowserLaunchUx.guidanceFa()
         raw == "error:no_window" -> "پنجره فعالی پیدا نشد؛ کروم را باز کنید و دوباره Snapshot بزنید."
@@ -149,7 +166,7 @@ object RelayCrypto {
  * admin token on the other side, so a stolen code alone pairs nothing.
  */
 object RelayProtocol {
-    const val APP_VERSION = "0.2.3"
+    const val APP_VERSION = "0.3.0"
     /** Command verbs this APK actually understands; sent on hello so the relay
      * can refuse newer commands to an old APK instead of letting its parser
      * reject them as a misleading bad_signature_or_expired. */

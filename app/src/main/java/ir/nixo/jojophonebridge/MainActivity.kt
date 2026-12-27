@@ -24,6 +24,10 @@ class MainActivity : Activity() {
     private lateinit var result: TextView
     private lateinit var snapshotButton: Button
     private val handler = Handler(Looper.getMainLooper())
+    private val ticker = Handler(Looper.getMainLooper())
+    private var pairingCode: String? = null
+    private var pairingExpiresAtMs = 0L
+    private lateinit var codeView: TextView
     private var snapshotPending = false
     private var toast: Toast? = null
 
@@ -35,7 +39,7 @@ class MainActivity : Activity() {
         fun text(s: String, size: Float = 16f) = TextView(this).apply { text = s; textSize = size }.also { col.addView(it) }
         fun button(s: String, fn: () -> Unit) = Button(this).apply { text = s; setOnClickListener { fn(); refresh() } }.also { col.addView(it) }
         text("Jojo Phone Bridge", 24f)
-        text("فقط مرورگر گوشی. بدون رضایت صریح شما هیچ دستوری اجرا نمی‌شود؛ هر رضایت ۱۵ دقیقه است و هر لحظه قابل توقف است. فیلد رمز عبور مسدود است.")
+        text("فقط مرورگر گوشی. بدون رضایت صریح شما هیچ دستوری اجرا نمی‌شود؛ مدت رضایت را خودتان انتخاب می‌کنید (۱۵ دقیقه، ۱ ساعت یا ۴ ساعت) و هر لحظه قابل توقف است. فیلد رمز عبور مسدود است.")
         status = text("")
         result = text("").apply { setTextIsSelectable(true) }
         button("۱) فعال‌کردن Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
@@ -53,17 +57,16 @@ class MainActivity : Activity() {
                     .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
             }
         }
-        button("۲) رضایت ۱۵ دقیقه‌ای و شروع") {
-            BridgeState.consent.grant(15)
-            startForegroundService(Intent(this, BridgeForegroundService::class.java))
-            val store = SecretStore(this)
-            val savedUrl = store.loadRelayUrl()
-            if (store.isPaired() && !savedUrl.isNullOrBlank()) {
-                RelayClient.start(this, savedUrl)
-                result.text = "رضایت فعال شد؛ اتصال relay هم شروع شد."
-            } else {
-                result.text = "رضایت فعال شد. حالا دکمه Snapshot را بزنید؛ کروم خودش باز می‌شود."
-            }
+        text("۲) رضایت و شروع — مدت را انتخاب کنید:", 18f)
+        val consentRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        col.addView(consentRow)
+        for (minutes in ConsentSession.OPTIONS_MINUTES) {
+            consentRow.addView(Button(this).apply {
+                text = SnapshotTestUx.consentLabel(minutes)
+                layoutParams = LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { startConsent(minutes); refresh() }
+            })
         }
         button("توقف فوری") {
             cancelSnapshotTest()
@@ -79,12 +82,13 @@ class MainActivity : Activity() {
             hint = "wss://your-relay.up.railway.app"
             setText(store.loadRelayUrl() ?: "")
         }; col.addView(relayInput)
-        val code = text("", 28f).apply { setTextIsSelectable(true) }
+        codeView = text("", 28f).apply { setTextIsSelectable(true) }
         RelayClient.listener = object : RelayClient.Listener {
             override fun onStatus(statusText: String) { refresh() }
-            override fun onPairingCode(pairingCode: String) {
-                code.text = "کد جفت‌سازی: $pairingCode"
-                result.text = "این کد ۵ دقیقه اعتبار دارد؛ آن را به جوجو بدهید."
+            override fun onPairingCode(newCode: String, expiresInSeconds: Long) {
+                pairingCode = newCode
+                pairingExpiresAtMs = System.currentTimeMillis() + expiresInSeconds * 1000L
+                result.text = "این کد را به جوجو بدهید؛ تا پایان شمارش معکوس همین کد ثابت می‌ماند، حتی اگر اتصال قطع و وصل شود."
                 refresh()
             }
         }
@@ -92,16 +96,20 @@ class MainActivity : Activity() {
             val url = relayInput.text.toString().trim()
             when {
                 !BridgeState.consent.active() ->
-                    result.text = "اول دکمه «رضایت ۱۵ دقیقه‌ای و شروع» را بزنید."
+                    result.text = "اول یکی از دکمه‌های رضایت (۱۵ دقیقه / ۱ ساعت / ۴ ساعت) را بزنید."
                 !RelayProtocol.validRelayUrl(RelayProtocol.deviceEndpoint(url)) ->
                     result.text = "آدرس relay معتبر نیست؛ باید با wss:// شروع شود."
                 else -> {
                     store.saveRelayUrl(url)
-                    code.text = ""
+                    pairingCode = null; pairingExpiresAtMs = 0L; codeView.text = ""
                     RelayClient.start(this, url)
                     result.text = "در حال اتصال به relay…"
                 }
             }
+        }
+        button("کد جفت‌سازی جدید") {
+            RelayClient.requestNewPairingCode()
+            result.text = "کد قبلی باطل و کد تازه ساخته می‌شود…"
         }
         button("قطع اتصال relay") {
             RelayClient.stop()
@@ -110,7 +118,7 @@ class MainActivity : Activity() {
         button("حذف جفت‌سازی") {
             RelayClient.stop()
             store.clearPairing()
-            code.text = ""
+            pairingCode = null; pairingExpiresAtMs = 0L; codeView.text = ""
             result.text = "جفت‌سازی حذف شد؛ برای اتصال دوباره باید کد جدید بسازید."
         }
         text("تست محلی:")
@@ -123,6 +131,28 @@ class MainActivity : Activity() {
         button("اسکرول بالا") { result.text = SnapshotTestUx.resultText(BridgeState.execute(BridgeCommand.Scroll(false))) }
         setContentView(ScrollView(this).apply { addView(col) })
         refresh()
+    }
+
+    private fun startConsent(minutes: Long) {
+        BridgeState.consent.grant(minutes)
+        startForegroundService(Intent(this, BridgeForegroundService::class.java))
+        val store = SecretStore(this)
+        val savedUrl = store.loadRelayUrl()
+        val label = SnapshotTestUx.consentLabel(minutes)
+        if (store.isPaired() && !savedUrl.isNullOrBlank()) {
+            RelayClient.start(this, savedUrl)
+            result.text = "رضایت $label فعال شد؛ اتصال relay هم شروع شد."
+        } else {
+            result.text = "رضایت $label فعال شد. حالا دکمه Snapshot را بزنید؛ کروم خودش باز می‌شود."
+        }
+    }
+
+    /** 1s UI ticker: consent remaining + pairing-code countdown stay live. */
+    private val tick = object : Runnable {
+        override fun run() {
+            if (::status.isInitialized) refresh()
+            ticker.postDelayed(this, 1_000L)
+        }
     }
 
     /**
@@ -203,8 +233,14 @@ class MainActivity : Activity() {
         toast = Toast.makeText(this, message, Toast.LENGTH_SHORT).also { it.show() }
     }
 
-    override fun onResume() { super.onResume(); if (::status.isInitialized) refresh() }
+    override fun onResume() {
+        super.onResume()
+        if (::status.isInitialized) refresh()
+        ticker.removeCallbacks(tick); ticker.postDelayed(tick, 1_000L)
+    }
+    override fun onPause() { ticker.removeCallbacks(tick); super.onPause() }
     override fun onDestroy() {
+        ticker.removeCallbacks(tick)
         handler.removeCallbacksAndMessages(null)
         // Relay connection itself survives leaving the screen (consent-bound);
         // only detach the UI listener.
@@ -214,11 +250,21 @@ class MainActivity : Activity() {
     private fun refresh() {
         val a11y = if (BridgeState.service != null) "روشن" else "خاموش"
         val consent = if (BridgeState.consent.active())
-            "فعال (${SnapshotTestUx.persianDigits(BridgeState.consent.remainingSeconds().toInt())} ثانیه)" else "غیرفعال"
+            "فعال (${SnapshotTestUx.durationText(BridgeState.consent.remainingSeconds())} مانده)" else "غیرفعال"
         val paired = if (SecretStore(this).isPaired()) "جفت‌شده" else "جفت‌نشده"
         val overlay = if (Settings.canDrawOverlays(this)) "فعال" else "غیرفعال"
         val fsi = if (Build.VERSION.SDK_INT < 34 ||
             getSystemService(NotificationManager::class.java).canUseFullScreenIntent()) "فعال" else "غیرفعال"
         status.text = "Accessibility: $a11y\nرضایت: $consent\nrelay: ${BridgeState.relayStatus} ($paired)\nنمایش روی برنامه‌ها: $overlay — اعلان تمام‌صفحه: $fsi\nآخرین نتیجه: ${BridgeState.lastResult.lineSequence().firstOrNull() ?: ""}"
+        if (::codeView.isInitialized) {
+            val code = pairingCode
+            val remainingMs = pairingExpiresAtMs - System.currentTimeMillis()
+            codeView.text = when {
+                code == null -> ""
+                remainingMs <= 0 -> "کد جفت‌سازی منقضی شد؛ «کد جفت‌سازی جدید» را بزنید."
+                else -> "کد جفت‌سازی: ${SnapshotTestUx.persianDigits(code.toIntOrNull() ?: 0)}\n" +
+                    "اعتبار: ${SnapshotTestUx.durationText(remainingMs / 1000L)}"
+            }
+        }
     }
 }

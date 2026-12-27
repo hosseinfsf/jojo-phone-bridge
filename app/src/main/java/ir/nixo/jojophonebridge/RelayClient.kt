@@ -30,7 +30,9 @@ import java.util.concurrent.TimeUnit
 object RelayClient {
     interface Listener {
         fun onStatus(status: String)
-        fun onPairingCode(code: String)
+        /** [expiresInSeconds] is the code's remaining life; the same code is
+         * re-delivered with a smaller value after a reconnect (stable code). */
+        fun onPairingCode(code: String, expiresInSeconds: Long)
     }
 
     @Volatile var listener: Listener? = null
@@ -74,6 +76,19 @@ object RelayClient {
 
     fun isRunning(): Boolean = shouldRun
 
+    /** Explicitly replace the current pairing code with a fresh one. Normal
+     * reconnects keep the same code until it expires or is used. */
+    fun requestNewPairingCode() {
+        val ws = socket; val context = appContext
+        if (ws == null || context == null || !shouldRun) {
+            setStatus("اول اتصال relay را شروع کنید، بعد کد جدید بخواهید"); return
+        }
+        send(ws, JSONObject().put("type", "pair_start")
+            .put("clientId", SecretStore(context).pairingClientId())
+            .put("forceNew", true))
+        setStatus("در حال ساخت کد جفت‌سازی جدید…")
+    }
+
     private fun scheduleConsentWatchdog() {
         handler.postDelayed({
             if (!shouldRun) return@postDelayed
@@ -90,7 +105,7 @@ object RelayClient {
         val context = appContext ?: return
         val url = relayUrl ?: return
         if (!shouldRun) return
-        if (!BridgeState.consent.active()) { setStatus("اول رضایت ۱۵ دقیقه‌ای را فعال کنید"); return }
+        if (!BridgeState.consent.active()) { setStatus("اول یکی از دکمه‌های رضایت را فعال کنید"); return }
         val endpoint = RelayProtocol.deviceEndpoint(url)
         if (!RelayProtocol.validRelayUrl(endpoint)) {
             setStatus("آدرس relay معتبر نیست؛ باید wss:// باشد")
@@ -144,7 +159,8 @@ object RelayClient {
                         .put("proof", RelayProtocol.helloProof(secret, deviceId, challenge)))
                     setStatus("متصل؛ در حال احراز هویت…")
                 } else {
-                    send(ws, JSONObject().put("type", "pair_start"))
+                    send(ws, JSONObject().put("type", "pair_start")
+                        .put("clientId", store.pairingClientId()))
                     setStatus("متصل؛ در حال ساخت کد جفت‌سازی…")
                 }
                 // Remember the challenge for a possible paired_ack on this socket.
@@ -152,8 +168,9 @@ object RelayClient {
             }
             "pair_code" -> {
                 val code = msg.optString("code")
-                setStatus("کد جفت‌سازی ساخته شد (۵ دقیقه اعتبار)")
-                handler.post { listener?.onPairingCode(code) }
+                val expires = msg.optLong("expiresInSeconds", 300L)
+                setStatus("کد جفت‌سازی آماده است؛ تا پایان شمارش معکوس همین کد ثابت می‌ماند")
+                handler.post { listener?.onPairingCode(code, expires) }
             }
             "paired" -> {
                 val deviceId = msg.optString("deviceId")

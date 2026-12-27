@@ -15,6 +15,23 @@ class CoreTest {
         now += 16 * 60_000L; assertFalse(c.active())
         c.grant(15); c.revoke(); assertFalse(c.active())
     }
+    @Test fun consentOptions15m1h4h() {
+        assertEquals(listOf(15L, 60L, 240L), ConsentSession.OPTIONS_MINUTES)
+        var now = 0L; val c = ConsentSession { now }
+        c.grant(60); now += 59 * 60_000L; assertTrue(c.active())
+        now += 2 * 60_000L; assertFalse(c.active())
+        c.grant(240); now += 239 * 60_000L; assertTrue(c.active())
+        assertEquals(60L, c.remainingSeconds())
+        // Only the three UI durations are grantable.
+        assertThrows(IllegalArgumentException::class.java) { c.grant(30) }
+        assertThrows(IllegalArgumentException::class.java) { c.grant(24 * 60) }
+        assertEquals("۱۵ دقیقه", SnapshotTestUx.consentLabel(15))
+        assertEquals("۱ ساعت", SnapshotTestUx.consentLabel(60))
+        assertEquals("۴ ساعت", SnapshotTestUx.consentLabel(240))
+        assertEquals("۱۴:۳۲", SnapshotTestUx.durationText(14 * 60 + 32))
+        assertEquals("۳:۵۹:۰۵", SnapshotTestUx.durationText(3 * 3600 + 59 * 60 + 5))
+        assertEquals("۰۰:۰۰", SnapshotTestUx.durationText(-5))
+    }
     @Test fun parser() {
         assertEquals(BridgeCommand.Tap(10, 20), CommandParser.parse("tap:10:20"))
         assertEquals(BridgeCommand.TypeText("سلام"), CommandParser.parse("type:سلام"))

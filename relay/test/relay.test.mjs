@@ -295,3 +295,60 @@ test("status/command after restart with persisted offline device do not crash", 
   assert.equal((await api(second.base, "POST", "/api/command", { command: "snapshot" })).status, 409);
   assert.equal((await api(second.base, "POST", "/api/command", { command: "openChrome", deviceId })).status, 409);
 });
+
+test("pairing code is stable across reconnect, forceNew replaces it", async (t) => {
+  const { base, wsUrl } = await startRelay(t);
+  const clientId = "phone-client-1234";
+  const first = await connectPhone(wsUrl);
+  first.send(JSON.stringify({ type: "pair_start", clientId }));
+  const code1 = await first.next("pair_code");
+  assert.match(code1.code, /^\d{6}$/);
+  assert.ok(code1.expiresInSeconds > 290 && code1.expiresInSeconds <= 300);
+  first.terminate(); // socket drop must NOT invalidate the code
+
+  const second = await connectPhone(wsUrl);
+  t.after(() => second.terminate());
+  second.send(JSON.stringify({ type: "pair_start", clientId }));
+  const code2 = await second.next("pair_code");
+  assert.equal(code2.code, code1.code); // same code, not a new one
+  assert.ok(code2.expiresInSeconds <= code1.expiresInSeconds);
+
+  // The stable code still pairs, and pairing lands on the new socket.
+  const paired = await api(base, "POST", "/api/pair", { code: code1.code });
+  assert.equal(paired.status, 200);
+  const msg = await second.next("paired");
+  assert.equal(msg.deviceId, paired.body.deviceId);
+
+  // forceNew mints a different code and kills the previous one.
+  const third = await connectPhone(wsUrl);
+  t.after(() => third.terminate());
+  third.send(JSON.stringify({ type: "pair_start", clientId }));
+  const code3 = await third.next("pair_code");
+  third.send(JSON.stringify({ type: "pair_start", clientId, forceNew: true }));
+  const code4 = await third.next("pair_code");
+  assert.notEqual(code4.code, code3.code);
+  assert.equal((await api(base, "POST", "/api/pair", { code: code3.code })).status, 404);
+});
+
+test("stale cleanup removes only offline devices past the threshold (admin only)", async (t) => {
+  const { base, wsUrl, relay } = await startRelay(t, { commandToken: COMMAND });
+  const stale = await pairPhone(t, base, wsUrl);
+  const fresh = await pairPhone(t, base, wsUrl);
+  // Simulate: stale device offline and unseen for 40 days; fresh stays online.
+  const staleDevice = relay.devices.get(stale.deviceId);
+  staleDevice.ws = null;
+  staleDevice.lastSeenAt = Date.now() - 40 * 24 * 3600_000;
+
+  // COMMAND_TOKEN must not be able to clean up (delete) devices.
+  assert.equal((await api(base, "POST", "/api/devices/cleanup", { olderThanMs: 0 }, COMMAND)).status, 403);
+  // Default threshold is 30 days: the 40-day offline device goes, online stays.
+  const out = await api(base, "POST", "/api/devices/cleanup", {});
+  assert.equal(out.status, 200);
+  assert.deepEqual(out.body.removed, [stale.deviceId]);
+  assert.equal(out.body.remaining, 1);
+  assert.ok(relay.devices.has(fresh.deviceId));
+  // Even olderThanMs=0 never removes an online device.
+  const out2 = await api(base, "POST", "/api/devices/cleanup", { olderThanMs: 0 });
+  assert.deepEqual(out2.body.removed, []);
+  assert.equal((await api(base, "POST", "/api/devices/cleanup", { olderThanMs: -1 })).status, 400);
+});
