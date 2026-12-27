@@ -277,3 +277,21 @@ test("sanitizeCapabilities drops unknown verbs, falls back to legacy", () => {
   assert.deepEqual(sanitizeCapabilities(["shell", "rm"]), LEGACY_CAPABILITIES);
   assert.deepEqual(sanitizeCapabilities(["snapshot", "snapshot", "openChrome"]), ["snapshot", "openChrome"]);
 });
+
+test("status/command after restart with persisted offline device do not crash", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jojo-relay-"));
+  const dbPath = path.join(dir, "devices.json");
+  const masterKey = crypto.randomBytes(32).toString("hex");
+  const first = await startRelay(t, { dbPath, masterKey });
+  const { deviceId } = await pairPhone(t, first.base, first.wsUrl);
+  await first.relay.close();
+
+  // Reloaded device has ws=null until the phone reconnects.
+  const second = await startRelay(t, { dbPath, masterKey });
+  const status = await api(second.base, "GET", "/api/status");
+  assert.equal(status.status, 200);
+  assert.equal(status.body.devices[0].id, deviceId);
+  assert.equal(status.body.devices[0].online, false);
+  assert.equal((await api(second.base, "POST", "/api/command", { command: "snapshot" })).status, 409);
+  assert.equal((await api(second.base, "POST", "/api/command", { command: "openChrome", deviceId })).status, 409);
+});

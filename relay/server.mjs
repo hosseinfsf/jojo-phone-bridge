@@ -149,8 +149,12 @@ export function createRelay(options = {}) {
   load();
 
   // ---- helpers ---------------------------------------------------------------
+  // ws is null for a persisted device that has not reconnected since a relay
+  // restart; `d.ws?.readyState === d.ws.OPEN` throws in that state.
+  function isOpen(ws) { return !!ws && ws.readyState === ws.OPEN; }
+
   function send(ws, obj) {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+    if (isOpen(ws)) ws.send(JSON.stringify(obj));
   }
 
   function callerRole(req) {
@@ -197,9 +201,9 @@ export function createRelay(options = {}) {
   function onlineDevice(deviceId) {
     if (deviceId) {
       const d = devices.get(deviceId);
-      return d?.ws && d.ws.readyState === d.ws.OPEN ? [deviceId, d] : null;
+      return d && isOpen(d.ws) ? [deviceId, d] : null;
     }
-    const online = [...devices.entries()].filter(([, d]) => d.ws?.readyState === d.ws.OPEN);
+    const online = [...devices.entries()].filter(([, d]) => isOpen(d.ws));
     return online.length === 1 ? online[0] : null;
   }
 
@@ -254,7 +258,7 @@ export function createRelay(options = {}) {
       if (req.method === "GET" && url.pathname === "/api/status") {
         return json(res, 200, {
           devices: [...devices.entries()].map(([id, d]) => ({
-            id, online: d.ws?.readyState === d.ws.OPEN, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
+            id, online: isOpen(d.ws), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
             appVersion: d.appVersion ?? null, capabilities: d.capabilities ?? LEGACY_CAPABILITIES,
           })),
           pairingSessions: pairingSessions.size,
