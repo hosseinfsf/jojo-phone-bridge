@@ -123,6 +123,11 @@ export function createRelay(options = {}) {
   // ---- encrypted persistence -------------------------------------------------
   function persist() {
     if (!dbPath) return;
+    try { persistInner(); }
+    catch (err) { console.error(`persist failed (pairings kept in memory): ${err.message}`); }
+  }
+
+  function persistInner() {
     const plain = JSON.stringify([...devices.entries()].map(([id, d]) => ({
       id, secret: d.secret.toString("base64"), createdAt: d.createdAt, lastSeenAt: d.lastSeenAt,
       appVersion: d.appVersion ?? null, capabilities: d.capabilities ?? LEGACY_CAPABILITIES,
@@ -142,6 +147,19 @@ export function createRelay(options = {}) {
 
   function load() {
     if (!dbPath || !fs.existsSync(dbPath)) return;
+    try { loadInner(); }
+    catch (err) {
+      // A corrupt file or a rotated RELAY_MASTER_KEY used to crash-loop
+      // every deploy. Quarantine the encrypted blob and start empty:
+      // phones simply re-pair, and no plaintext ever touches disk.
+      const quarantine = `${dbPath}.corrupt-${Date.now()}`;
+      try { fs.renameSync(dbPath, quarantine); } catch { /* keep starting */ }
+      console.error(`device DB unreadable (${err.message}); quarantined, starting empty`);
+      devices.clear();
+    }
+  }
+
+  function loadInner() {
     const blob = JSON.parse(fs.readFileSync(dbPath, "utf8"));
     const decipher = crypto.createDecipheriv("aes-256-gcm", masterKey, Buffer.from(blob.iv, "base64"));
     decipher.setAuthTag(Buffer.from(blob.tag, "base64"));
@@ -161,7 +179,8 @@ export function createRelay(options = {}) {
   function isOpen(ws) { return !!ws && ws.readyState === ws.OPEN; }
 
   function send(ws, obj) {
-    if (isOpen(ws)) ws.send(JSON.stringify(obj));
+    if (!isOpen(ws)) return;
+    try { ws.send(JSON.stringify(obj)); } catch { /* socket died mid-send */ }
   }
 
   function callerRole(req) {
@@ -183,26 +202,31 @@ export function createRelay(options = {}) {
     return new Promise((resolve, reject) => {
       let size = 0;
       const chunks = [];
+      let tooLarge = false;
       req.on("data", (c) => {
         size += c.length;
-        if (size > 16_384) { reject(new Error("body_too_large")); req.destroy(); return; }
+        if (size > 16_384) { tooLarge = true; chunks.length = 0; return; } // drain, don't destroy
         chunks.push(c);
       });
       req.on("end", () => {
+        if (tooLarge) return reject(Object.assign(new Error("body_too_large"), { status: 413 }));
         try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); }
-        catch { reject(new Error("bad_json")); }
+        catch { reject(Object.assign(new Error("bad_json"), { status: 400 })); }
       });
       req.on("error", reject);
     });
   }
 
   function json(res, status, obj) {
-    res.writeHead(status, {
-      "content-type": "application/json",
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-    });
-    res.end(JSON.stringify(obj));
+    if (res.destroyed || res.writableEnded) return;
+    try {
+      res.writeHead(status, {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(JSON.stringify(obj));
+    } catch { /* client disconnected mid-response */ }
   }
 
   function onlineDevice(deviceId) {
@@ -247,8 +271,10 @@ export function createRelay(options = {}) {
 
   // ---- HTTP API ---------------------------------------------------------------
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, "http://relay.local");
+    req.on("error", () => {});
+    res.on("error", () => {});
     try {
+      const url = new URL(req.url, "http://relay.local");
       if (req.method === "GET" && url.pathname === "/health") {
         return json(res, 200, { ok: true, service: "jojo-phone-bridge-relay" });
       }
@@ -350,11 +376,15 @@ export function createRelay(options = {}) {
       return json(res, err.status ?? 500, { error: err.message ?? "internal_error", ...(err.details ?? {}) });
     }
   });
+  // Malformed request lines / aborted TLS handshakes must not crash us.
+  server.on("clientError", (err, socket) => { try { socket.destroy(); } catch { /* gone */ } });
 
   // ---- WebSocket (phone side) --------------------------------------------------
   const wss = new WebSocketServer({ server, path: "/ws/device", maxPayload: 65_536 });
 
+  wss.on("error", (err) => console.error(`websocket server error: ${err.message}`));
   wss.on("connection", (ws, req) => {
+    ws.on("error", () => { /* abrupt disconnect; close handler cleans up */ });
     ws.isAlive = true;
     ws.on("pong", () => { ws.isAlive = true; });
     const challenge = crypto.randomBytes(16).toString("hex");
@@ -363,6 +393,11 @@ export function createRelay(options = {}) {
     send(ws, { type: "challenge", nonce: challenge, serverTimeMs: now() });
 
     ws.on("message", (raw) => {
+      try { handleMessage(raw); }
+      catch (err) { console.error(`ws message handler error: ${err.message}`); }
+    });
+
+    function handleMessage(raw) {
       let msg;
       try { msg = JSON.parse(raw.toString("utf8")); } catch { return send(ws, { type: "error", error: "bad_json" }); }
       if (!msg || typeof msg.type !== "string") return send(ws, { type: "error", error: "bad_message" });
@@ -446,6 +481,7 @@ export function createRelay(options = {}) {
         const pending = pendingCommands.get(msg.id);
         if (!pending || pending.deviceId !== ws.deviceId) return;
         const device = devices.get(ws.deviceId);
+        if (!device) return; // revoked while the command was in flight
         const result = typeof msg.result === "string" ? msg.result.slice(0, 20_000) : "";
         const expected = hmacHex(device.secret, `result|${msg.id}|${result}`);
         pendingCommands.delete(msg.id);
@@ -458,7 +494,7 @@ export function createRelay(options = {}) {
       }
 
       return send(ws, { type: "error", error: "unknown_type" });
-    });
+    }
 
     ws.on("close", () => {
       // Pairing sessions deliberately survive a socket close so the same
@@ -473,9 +509,9 @@ export function createRelay(options = {}) {
 
   const heartbeat = setInterval(() => {
     for (const ws of wss.clients) {
-      if (!ws.isAlive) { ws.terminate(); continue; }
+      if (!ws.isAlive) { try { ws.terminate(); } catch { /* gone */ } continue; }
       ws.isAlive = false;
-      ws.ping();
+      try { ws.ping(); } catch { try { ws.terminate(); } catch { /* gone */ } }
     }
     for (const [hash, s] of pairingSessions) {
       if (now() > s.expiresAt) {
@@ -496,8 +532,14 @@ export function createRelay(options = {}) {
     },
     async close() {
       clearInterval(heartbeat);
-      for (const ws of wss.clients) ws.terminate();
+      for (const pending of pendingCommands.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(Object.assign(new Error("relay_shutting_down"), { status: 503 }));
+      }
+      pendingCommands.clear();
+      for (const ws of wss.clients) { try { ws.terminate(); } catch { /* gone */ } }
       await new Promise((resolve) => wss.close(resolve));
+      server.closeIdleConnections?.();
       await new Promise((resolve) => server.close(resolve));
     },
   };
@@ -507,4 +549,24 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const relay = createRelay();
   const address = await relay.listen();
   console.log(`jojo-phone-bridge relay listening on ${address.address}:${address.port}`);
+
+  let shuttingDown = false;
+  async function shutdown(signal, code = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`received ${signal}, shutting down gracefully`);
+    const force = setTimeout(() => process.exit(code), 10_000);
+    force.unref();
+    try { await relay.close(); } catch { /* exit anyway */ }
+    process.exit(code);
+  }
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("unhandledRejection", (err) => {
+    console.error(`unhandled rejection (relay stays up): ${err?.message ?? err}`);
+  });
+  process.on("uncaughtException", (err) => {
+    console.error(`uncaught exception: ${err.message}`);
+    shutdown("uncaughtException", 1);
+  });
 }

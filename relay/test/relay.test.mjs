@@ -352,3 +352,92 @@ test("stale cleanup removes only offline devices past the threshold (admin only)
   assert.deepEqual(out2.body.removed, []);
   assert.equal((await api(base, "POST", "/api/devices/cleanup", { olderThanMs: -1 })).status, 400);
 });
+
+test("corrupt device DB is quarantined, relay starts instead of crash-looping", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jojo-relay-"));
+  const dbPath = path.join(dir, "devices.json");
+  fs.writeFileSync(dbPath, "not json at all {{{");
+  const masterKey = crypto.randomBytes(32).toString("hex");
+  const { base, relay } = await startRelay(t, { dbPath, masterKey });
+  assert.equal(relay.devices.size, 0);
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  assert.ok(fs.readdirSync(dir).some((f) => f.includes(".corrupt-")), "bad DB quarantined");
+  // Wrong master key on a valid DB: same graceful path, no crash loop.
+  const db2 = path.join(dir, "devices2.json");
+  const good = await startRelay(t, { dbPath: db2, masterKey });
+  await pairPhone(t, good.base, good.wsUrl);
+  await good.relay.close();
+  const wrong = createRelay({ adminToken: ADMIN, dbPath: db2, masterKey: crypto.randomBytes(32).toString("hex") });
+  t.after(() => wrong.close());
+  assert.equal(wrong.devices.size, 0);
+});
+
+test("persist failure does not crash pairing (disk error is logged, memory kept)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jojo-relay-"));
+  const blocker = path.join(dir, "blocker");
+  fs.writeFileSync(blocker, "a file, not a directory");
+  const dbPath = path.join(blocker, "devices.json"); // mkdir under a file fails
+  const masterKey = crypto.randomBytes(32).toString("hex");
+  const { base, wsUrl } = await startRelay(t, { dbPath, masterKey });
+  const { deviceId } = await pairPhone(t, base, wsUrl); // persist throws inside, must be swallowed
+  const status = await api(base, "GET", "/api/status");
+  assert.equal(status.status, 200);
+  assert.equal(status.body.devices[0].id, deviceId);
+  assert.equal(status.body.devices[0].online, true);
+});
+
+test("malformed ws messages and abrupt disconnects do not crash the relay", async (t) => {
+  const { base, wsUrl } = await startRelay(t);
+  const ws = await connectPhone(wsUrl);
+  ws.send("not json");
+  ws.send(JSON.stringify({ type: 42 }));
+  ws.send(JSON.stringify({ type: "result", id: "x", result: "y", signature: "z" }));
+  ws.send(JSON.stringify({ type: "hello", deviceId: { evil: true }, proof: null }));
+  ws.send(JSON.stringify({ type: "paired_ack", deviceId: ["x"], proof: 123 }));
+  ws.terminate(); // abrupt drop, no close frame
+  const ws2 = await connectPhone(wsUrl);
+  t.after(() => ws2.terminate());
+  ws2.send(JSON.stringify({ type: "pair_start", clientId: "phone-client-9999" }));
+  assert.match((await ws2.next("pair_code")).code, /^\d{6}$/);
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+});
+
+test("oversized and malformed HTTP bodies get clean errors, socket stays usable", async (t) => {
+  const { base } = await startRelay(t);
+  const big = await fetch(`${base}/api/command`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" },
+    body: JSON.stringify({ command: "type:" + "x".repeat(40_000) }),
+  });
+  assert.equal(big.status, 413);
+  const bad = await fetch(`${base}/api/command`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" },
+    body: "{broken json",
+  });
+  assert.equal(bad.status, 400);
+  assert.equal((await api(base, "GET", "/api/status")).status, 200);
+});
+
+test("SIGTERM shuts down gracefully with exit code 0 (Railway redeploy)", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const port = 18000 + Math.floor(Math.random() * 2000);
+  const child = spawn(process.execPath, [new URL("../server.mjs", import.meta.url).pathname], {
+    env: { ...process.env, ADMIN_TOKEN: ADMIN, PORT: String(port), DB_PATH: "", COMMAND_TOKEN: "" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => child.kill("SIGKILL"));
+  let out = "";
+  child.stdout.on("data", (d) => { out += d; });
+  const deadline = Date.now() + 10_000;
+  while (!out.includes("listening")) {
+    if (Date.now() > deadline) throw new Error(`relay did not start: ${out}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+  child.kill("SIGTERM");
+  const { code, signal } = await exited;
+  assert.equal(signal, null);
+  assert.equal(code, 0);
+  assert.match(out, /shutting down gracefully/);
+});
