@@ -85,3 +85,12 @@ explicit «کد جفت‌سازی جدید» button. Relay gained admin-only
 `POST /api/devices/cleanup` (+ `--cleanup-stale [days]` helper) to remove
 offline devices unseen past a threshold (default 30 days); online devices are
 never removed and the least-privilege `COMMAND_TOKEN` cannot call it.
+
+## Support / Donate
+
+If this project helps you, you can support its development with USDT:
+
+- **USDT (TRC20):** `TUnJwizjDDfsFZcsjfHXedQDoVnhrJyHWU`
+- **USDT (BEP20):** `0xfaD4c5F7751e404B395C92221305Df1CF794D370`
+
+Please double-check the network before sending. Thank you!
